@@ -312,7 +312,7 @@ local function BuildInstList()
     local items = {}
     if sel.mode == "zones" then
         local instanceNames = {}   -- an instance has its own entry under Dungeons: not a zone
-        for _, inst in ipairs(LM_Data) do instanceNames[inst.name] = true end
+        for _, inst in ipairs(LM_Data) do instanceNames[inst.name] = true; if inst.zn then instanceNames[inst.zn] = true end end
         for i, z in ipairs(LM_Zones or {}) do
             if not z.sorted then
                 z.sorted = true
@@ -331,7 +331,7 @@ local function BuildInstList()
             for _, q in ipairs(z.quests) do if inLog[q.id] then hasLog = true break end end
             local foreign = #z.quests - total
             if total > 0 and not instanceNames[z.name] and not (total <= 3 and foreign >= 8 and done == 0 and not hasLog) then
-                table.insert(items, { idx = i, name = z.name, lvl = z.lvl, exp = ZONE_EXP[z.map] or 1, kind = 1, ord = 0, e = z })
+                table.insert(items, { idx = i, name = z.name, zn = z.zn, lvl = z.lvl, exp = ZONE_EXP[z.map] or 1, kind = 1, ord = 0, e = z })
             end
         end
     else
@@ -709,10 +709,10 @@ local function SelectHere()
     local here, sub = GetRealZoneText(), GetZoneText()
     if sel.mode == "zones" then
         for _, d in ipairs(instList) do
-            if d.name == here or d.name == sub then sel.zone = d.idx; return true end
+            if d.name == here or d.name == sub or d.zn == here or d.zn == sub then sel.zone = d.idx; return true end
         end
     else
-        for i, inst in ipairs(LM_Data) do if inst.name == here then sel.inst = i; return true end end
+        for i, inst in ipairs(LM_Data) do if inst.name == here or inst.zn == here then sel.inst = i; return true end end
         for _, d in ipairs(instList) do
             if d.e and (d.e.zone == here or d.e.zone == sub) then sel.inst = d.idx; return true end
         end
@@ -998,13 +998,13 @@ end
 local function PickStart()
     local here, sub = GetRealZoneText(), GetZoneText()
     for i, inst in ipairs(LM_Data) do
-        if inst.name == here then sel.mode = "dungeons"; sel.inst = i; return end
+        if inst.name == here or inst.zn == here then sel.mode = "dungeons"; sel.inst = i; return end
     end
     sel.mode = LM_DB.lastMode == "zones" and LM_Zones and "zones" or "dungeons"
     BuildInstList()
     if sel.mode == "zones" then
         for _, d in ipairs(instList) do
-            if d.name == here or d.name == sub then sel.zone = d.idx; return end
+            if d.name == here or d.name == sub or d.zn == here or d.zn == sub then sel.zone = d.idx; return end
         end
         for _, d in ipairs(instList) do if d.name == LM_DB.lastZone then sel.zone = d.idx; return end end
     else

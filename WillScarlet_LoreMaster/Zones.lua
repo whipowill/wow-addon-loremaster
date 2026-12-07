@@ -3185,7 +3185,7 @@ LM_Zones = {
 {id=11042,t="A Mystifying Vision",l=67,a=67,rm=1101,cm=0,f=1,alt={},pz="Nagrand",px=55.4,py=68.7,cx=33.0,cy=71.4,lx=26.5,ly=71.8,g="Seer Jovar (55, 69)",pre="",fol="",obj="Speak with Rocket-Chief Fuselage at Area 52.",r={}},
 {id=11044,t="Visions of Destruction",l=67,a=67,rm=1101,cm=0,f=1,alt={},pz="Nagrand",px=55.4,py=68.7,cx=33.0,cy=71.4,lx=26.5,ly=71.8,g="Seer Jovar (55, 69)",pre="",fol="",obj="Speak with Wing Commander Nuainn at Wildhammer Stronghold.",r={}},
 {id=11048,t="Kroghan's Report",l=67,a=67,rm=690,cm=0,f=2,alt={},pz="Nagrand",px=55.4,py=37.5,cx=33.0,cy=61.5,lx=26.4,ly=61.4,g="Captain Kroghan (55, 37)",pre="",fol="",obj="Speak with Blood Guard Gulmok at Shadowmoon Village.",r={}}}},
-{id=3522,name="Blade's Edge Mountains",map=530,lvl=65,quests={
+{id=3522,name="Blade's Edge",zn="Blade's Edge Mountains",map=530,lvl=65,quests={
 {id=9794,t="No Time for Curiosity",l=65,a=64,rm=1101,cm=0,f=1,alt={},pz="Blade's Edge Mountains",px=26.6,py=95.0,cx=32.0,cy=41.6,lx=25.0,ly=40.5,g="Timothy Daniels (27, 95)",pre="",fol="",obj="Deliver Timothy's Letter to Kialon at Sylvanaar in the Blade's Edge Mountains.",r={}},
 {id=9795,t="The Ogre Threat",l=65,a=64,rm=690,cm=0,f=2,alt={},g="Shadow Hunter Denjai",pre="",fol="",obj="Travel to Thunderlord Stronghold in the Blade's Edge Mountains and speak with Nekthar.",r={}},
 {id=10455,t="The Encroaching Wilderness",l=66,a=65,rm=1101,cm=0,f=1,alt={10486},pz="Blade's Edge Mountains",px=36.2,py=67.1,cx=35.0,cy=33.0,lx=29.5,ly=31.4,g="Rina Moonspring (36, 67)",pre="",fol="",obj="Slay 12 Grovestalker Lynxes.",r={}},

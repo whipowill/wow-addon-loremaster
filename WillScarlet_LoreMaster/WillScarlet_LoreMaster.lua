@@ -22,7 +22,7 @@ scanTip:SetOwner(UIParent, "ANCHOR_NONE")
 local function Size(fr, w, h) fr:SetWidth(w); fr:SetHeight(h) end
 local function ShowIf(fr, on) if on then fr:Show() else fr:Hide() end end
 local function ResetScroll(sc) sc.offset = 0; local sb = _G[sc:GetName() .. "ScrollBar"]; if sb then sb:SetValue(0) end end
-local function Print(msg) DEFAULT_CHAT_FRAME:AddMessage("|cffd8a657Will Scarlet's Lore Master:|r " .. msg) end
+local function Print(msg) DEFAULT_CHAT_FRAME:AddMessage("|cffd8a657Lore Master:|r " .. msg) end
 
 -- ------------------------------------------------------------------------------------------------ quest state
 local function ScanQuestLog()
@@ -479,6 +479,18 @@ end
 -- the chain a quest belongs to, written out step by step with how far you are: done / in your log / still to do, and where the next step starts
 local CHECK = "|TInterface\\Buttons\\UI-CheckBox-Check:14:14:0:-1|t"
 local ACTIVE = "|TInterface\\GossipFrame\\ActiveQuestIcon:14:14:0:0|t"
+local recById
+local function QuestRec(id)   -- the journal's record of a quest (map position, title) by quest id
+    if not id then return nil end
+    if not recById then
+        recById = {}
+        local function add(list) for _, qq in ipairs(list or {}) do if not recById[qq.id] then recById[qq.id] = qq end end end
+        for _, z in ipairs(LM_Zones or {}) do add(z.quests) end
+        for _, inst in ipairs(LM_Data or {}) do add(inst.quests) end
+    end
+    return recById[id]
+end
+
 local function ChainText(q)
     local idx = LM_ChainOf and (LM_ChainOf[q.id] or (q.alt and (function() for _, a in ipairs(q.alt) do if LM_ChainOf[a] then return LM_ChainOf[a] end end end)()))
     local all = idx and LM_Chains[idx]
@@ -490,9 +502,19 @@ local function ChainText(q)
     end
     -- only the steps that are yours: a chain can hold both factions' versions, or a step for another class
     local chain = {}
-    for _, id in ipairs(all) do
+    local function visible(id)
         local info = LM_ChainInfo[id] or {}
-        if isThis(id) or QuestVisible({ rm = info.rm or 0, cm = info.cm or 0, f = 0, a = 0 }) then table.insert(chain, id) end
+        return QuestVisible({ rm = info.rm or 0, cm = info.cm or 0, f = 0, a = 0 })
+    end
+    for _, step in ipairs(all) do
+        local pick
+        if type(step) == "table" then   -- the same step for other races / factions (Myzrael's Allies: Alliance and Horde version): the one that is yours
+            for _, id in ipairs(step) do if isThis(id) then pick = id; break end end
+            if not pick then for _, id in ipairs(step) do if visible(id) then pick = id; break end end end
+        elseif isThis(step) or visible(step) then
+            pick = step
+        end
+        if pick then table.insert(chain, pick) end
     end
     if #chain < 2 then return nil end
     -- how far you are: the furthest step that is done or in your log. The steps before it must be behind you (you cannot reach a step without them), even
@@ -515,7 +537,9 @@ local function ChainText(q)
     local out = {}
     local function giverText(info)
         if not info or (info.g == "" and info.z == "") then return "" end
-        return "|cff909090" .. info.g .. (info.z ~= "" and (info.g ~= "" and ", " or "") .. info.z or "") .. "|r"
+        local g, z = info.g, info.z
+        if info.gh and UnitFactionGroup("player") == "Horde" then g, z = info.gh, info.zh end   -- a quest with one giver per faction
+        return "|cff909090" .. g .. (z ~= "" and (g ~= "" and ", " or "") .. z or "") .. "|r"
     end
     if not nextStep then
         table.insert(out, "|cff40ff40You have finished this whole chain.|r")
@@ -539,11 +563,23 @@ local function ChainText(q)
             if g ~= "" then table.insert(out, "          " .. g) end
         end
     end
-    return table.concat(out, "\n")
+    -- where "show on map" should point: this quest cannot be picked up before the steps in front of it are done, so the next step that is still to do
+    local target
+    if nextStep then
+        local pos = 0
+        for i, id in ipairs(chain) do if isThis(id) then pos = i end end
+        local st = stepState(nextStep)
+        if nextStep < pos and st ~= 1 and st ~= 2 then target = chain[nextStep] end
+    end
+    return table.concat(out, "\n"), target
 end
 
 local function RefreshDetail(q)
-    ShowIf(f.mapBtn, q and q.pz)
+    local stepId
+    if q then local _; _, stepId = ChainText(q) end
+    local stepRec = QuestRec(stepId)
+    sel.mapQuest = (stepRec and stepRec.pz) and stepRec or q
+    ShowIf(f.mapBtn, sel.mapQuest and sel.mapQuest.pz)
     if not q then
         f.detailText:SetText("|cff909090Select a quest to read about it.|r")
         f.detailChild:SetHeight(f.detailText:GetHeight() + 4)
@@ -926,9 +962,9 @@ local function Build()
     Size(f.mapBtn, 28, 28); f.mapBtn:SetPoint("TOPRIGHT", -8, -6)
     f.mapBtn.icon = f.mapBtn:CreateTexture(nil, "ARTWORK"); f.mapBtn.icon:SetAllPoints(); f.mapBtn.icon:SetTexture("Interface\\Icons\\INV_Misc_Map_01")
     f.mapBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-    f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1); GameTooltip:Show() end)
+    f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); if sel.mapQuest and sel.quest and sel.mapQuest ~= sel.quest then GameTooltip:AddLine("This quest is part of a chain you have not reached yet: marks where the next step (" .. sel.mapQuest.t .. ") starts.", 1, 1, 1, true) else GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1) end; GameTooltip:Show() end)
     f.mapBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    f.mapBtn:SetScript("OnClick", function() ShowOnMap(sel.quest, f) end)
+    f.mapBtn:SetScript("OnClick", function() ShowOnMap(sel.mapQuest or sel.quest, f) end)
     f.detailState = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); f.detailState:SetPoint("TOPLEFT", 10, -26)
     MakeLine(f.detailPanel, 6, -42, 208)
     f.detailScroll = CreateFrame("ScrollFrame", "LMDetailScroll", f.detailPanel, "UIPanelScrollFrameTemplate")

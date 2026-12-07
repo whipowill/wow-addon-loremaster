@@ -1,0 +1,11 @@
+## Interface: 30300
+## Title: Will Scarlet's Lore Master
+## Notes: A journal of every dungeon and raid: bosses, what they drop (normal / heroic / 25 player) and the quests (with your progress), and the quests left in every zone. /lm or /loremaster
+## Version: 0.3
+## DefaultState: enabled
+## SavedVariables: LM_DB
+
+Data.lua
+Zones.lua
+Chains.lua
+WillScarlet_LoreMaster.lua

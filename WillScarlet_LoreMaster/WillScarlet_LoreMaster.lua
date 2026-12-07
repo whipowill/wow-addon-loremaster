@@ -224,7 +224,10 @@ local function UpdatePins()
     local n = 0
     for _, t in ipairs(targets) do
         local px, py
-        if t.c == c and t.z == z then px, py = t.x, t.y                         -- the zone's own map
+        if t.im then                                                            -- a spot inside an instance: only on that instance's own map (and floor)
+            local _, _, _, _, _, _, _, instId = GetInstanceInfo()
+            if IsInInstance() and instId == t.im and GetNumDungeonMapLevels() > 0 and GetCurrentMapDungeonLevel() == t.il then px, py = t.x, t.y end
+        elseif t.c == c and t.z == z then px, py = t.x, t.y                     -- the zone's own map
         elseif t.c == c and z == 0 and t.cx then px, py = t.cx, t.cy            -- the continent map
         elseif c == 0 or c == -1 then                                           -- the Azeroth / whole world map: placed inside the continent's area of that map
             local fx, fy = (t.lx or t.cx or 50) / 100, (t.ly or t.cy or 50) / 100   -- position inside the continent's land outline
@@ -265,17 +268,42 @@ local function ClearPins()
     UpdatePins()
 end
 
+local function EnsureClearBtn()
+    if clearBtn then return end
+    clearBtn = CreateFrame("Button", nil, WorldMapButton, "UIPanelButtonTemplate")
+    Size(clearBtn, 150, 22); clearBtn:SetFrameLevel(WorldMapButton:GetFrameLevel() + 25)
+    clearBtn:SetPoint("TOPRIGHT", WorldMapDetailFrame, "TOPRIGHT", -8, -8); clearBtn:SetText("Clear Journal Markers")
+    clearBtn:SetScript("OnClick", ClearPins)
+end
+
+-- a quest whose giver stands inside an instance: the marker goes on the instance's own map, which the game only shows while you are in it
+local function ShowInInstance(q, journal)
+    EnsureClearBtn()
+    for k, t in ipairs(targets) do if t.id == q.id then table.remove(targets, k) break end end
+    table.insert(targets, { id = q.id, im = q.im, il = q.il, x = q.ix, y = q.iy, title = q.t, icon = q.icon })
+    local instName = "its instance"
+    for _, inst in ipairs(LM_Data) do if inst.map == q.im then instName = inst.name end end
+    local _, _, _, _, _, _, _, instId = GetInstanceInfo()
+    if IsInInstance() and instId == q.im then
+        if journal then journal:Hide() end
+        ShowUIPanel(WorldMapFrame)
+        SetMapToCurrentZone()
+        if GetNumDungeonMapLevels() > 0 then SetDungeonMapLevel(q.il) end
+        UpdatePins()
+        Print(string.format("marked %s on the %s map (%.0f / %.0f). Right-click a marker or use /lm clear to remove.", q.t, instName, q.ix, q.iy))
+    else
+        UpdatePins()
+        Print(string.format("%s starts inside %s. The marker is set: it shows on the instance's map once you are inside.", q.t, instName))
+    end
+end
+
 local function ShowOnMap(q, journal)
+    if q and q.im and not q.pz then return ShowInInstance(q, journal) end
     if not q or not q.pz then return end
     for c = 1, 4 do
         for i, name in ipairs({ GetMapZones(c) }) do
             if name == q.pz then
-                if not clearBtn then
-                    clearBtn = CreateFrame("Button", nil, WorldMapButton, "UIPanelButtonTemplate")
-                    Size(clearBtn, 150, 22); clearBtn:SetFrameLevel(WorldMapButton:GetFrameLevel() + 25)
-                    clearBtn:SetPoint("TOPRIGHT", WorldMapDetailFrame, "TOPRIGHT", -8, -8); clearBtn:SetText("Clear Journal Markers")
-                    clearBtn:SetScript("OnClick", ClearPins)
-                end
+                EnsureClearBtn()
                 for k, t in ipairs(targets) do if t.id == q.id then table.remove(targets, k) break end end
                 table.insert(targets, { id = q.id, c = c, z = i, x = q.px, y = q.py, cx = q.cx, cy = q.cy, lx = q.lx, ly = q.ly, title = q.t, icon = q.icon })
                 if journal then journal:Hide() end
@@ -535,18 +563,12 @@ local function ChainText(q)
         elseif not nextStep then nextStep = i end
     end
     local out = {}
-    local function giverText(info)
-        if not info or (info.g == "" and info.z == "") then return "" end
-        local g, z = info.g, info.z
-        if info.gh and UnitFactionGroup("player") == "Horde" then g, z = info.gh, info.zh end   -- a quest with one giver per faction
-        return "|cff909090" .. g .. (z ~= "" and (g ~= "" and ", " or "") .. z or "") .. "|r"
-    end
     if not nextStep then
         table.insert(out, "|cff40ff40You have finished this whole chain.|r")
     else
         local info, st = LM_ChainInfo[chain[nextStep]], stepState(nextStep)
         local verb = (furthest == 0) and "Start with" or ((st == 1 or st == 2) and "In your quest log" or "Your next step is")
-        table.insert(out, string.format("|cffffffff%d of %d done.|r %s: |cffffffff%s|r %s", doneCount, #chain, verb, info and info.t or "?", giverText(info)))
+        table.insert(out, string.format("|cffffffff%d of %d done.|r %s: |cffffffff%s|r", doneCount, #chain, verb, info and info.t or "?"))
     end
     table.insert(out, "")
     for i, id in ipairs(chain) do
@@ -555,13 +577,12 @@ local function ChainText(q)
         if st == 4 then mark, color = CHECK .. "  ", "ff70c870"
         elseif st == 1 or st == 2 then mark, color = ACTIVE .. "  ", "ffffd100"
         elseif st == 3 then color = "ffff4040" end
-        local here = isThis(id) and "  |cffffffff<- this quest|r" or ""
         local label = i == nextStep and "|cffffffff" .. (info.t or "?") .. "|r" or (info.t or "?")
-        table.insert(out, string.format("%s|c%s%d. %s|r%s", mark, color, i, label, here))
-        if i == nextStep or i == 1 then
-            local g = giverText(info)
-            if g ~= "" then table.insert(out, "          " .. g) end
-        end
+        table.insert(out, string.format("%s|c%s%d. %s|r", mark, color, i, label))
+    end
+    if nextStep then
+        table.insert(out, "")
+        table.insert(out, "|cff909090Click the map button to pick up the next quest in the chain.|r")
     end
     -- where "show on map" should point: this quest cannot be picked up before the steps in front of it are done, so the next step that is still to do
     local target
@@ -578,8 +599,8 @@ local function RefreshDetail(q)
     local stepId
     if q then local _; _, stepId = ChainText(q) end
     local stepRec = QuestRec(stepId)
-    sel.mapQuest = (stepRec and stepRec.pz) and stepRec or q
-    ShowIf(f.mapBtn, sel.mapQuest and sel.mapQuest.pz)
+    sel.mapQuest = (stepRec and (stepRec.pz or stepRec.im)) and stepRec or q
+    ShowIf(f.mapBtn, sel.mapQuest and (sel.mapQuest.pz or sel.mapQuest.im))
     if not q then
         f.detailText:SetText("|cff909090Select a quest to read about it.|r")
         f.detailChild:SetHeight(f.detailText:GetHeight() + 4)
@@ -597,7 +618,8 @@ local function RefreshDetail(q)
     local fac = q.f == 1 and "  -  Alliance" or (q.f == 2 and "  -  Horde" or "")
     table.insert(lines, string.format("Level %d  (requires %d)%s", q.l, q.a, fac))
     add("Started by", q.loc or q.g)
-    if q.pz then table.insert(lines, string.format("|cffffd100Map|r\n%s (%.0f, %.0f)", q.pz, q.px, q.py)) end
+    if q.pz then table.insert(lines, string.format("|cffffd100Map|r\n%s (%.0f, %.0f)", q.pz, q.px, q.py))
+    elseif q.im then table.insert(lines, string.format("|cffffd100Map|r\nInside the instance (%.0f, %.0f)", q.ix, q.iy)) end
     add("Objective", q.aim or q.obj)
     add("Notes", q.note)
     local chainText = ChainText(q)

@@ -1,0 +1,1290 @@
+#!/usr/bin/env python3
+"""Generates the data files of the Lore Master addon (Data.lua, Zones.lua, Chains.lua and the map images in WillScarlet_LoreMaster/): every dungeon and raid with its
+bosses, their loot (normal / heroic / 25 player) and quests, the quests of every zone, and the quest chains.
+
+    python3 tools/make-lore-master-data.py
+
+Everything comes from an AzerothCore server's own data, so the journal shows what that server really does: its quest_template / quest_template_addon, loot and spawn tables
+(a local MySQL database, read only) and the client DBC files. Settings are environment variables:
+
+    LM_MYSQL_USER, LM_MYSQL_PASSWORD, LM_MYSQL_HOST, LM_MYSQL_DB   the world database (default acore / acore / 127.0.0.1 / acore_world)
+    LM_DBC_DIR       the folder with the server's extracted DBC files (Map.dbc, AreaTable.dbc, ...)        default: ./dbc next to this folder
+    LM_EQ_DIR        a folder holding the EveryQuest addon (the stock quest list)                          default: ./sources next to this folder
+    LM_ATLAS_DIR     a folder holding the Atlas, AtlasQuest and AtlasLoot addons                           default: ./sources next to this folder
+    LM_CLIENT_DBC_DIR  the game CLIENT's extracted DBC files (DungeonMap.dbc: the maps inside instances)      default: ./client-dbc next to this folder
+    LM_ADDON_DIR     where the data is written                                                             default: ../WillScarlet_LoreMaster
+
+Loot is what the SERVER's creature_loot_template says (references expanded, group chances worked out).
+"""
+import glob, os, re, shutil, struct, subprocess, sys
+from collections import defaultdict
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lm_names import short_name, short_zone
+import lm_instance_map
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DBC = os.environ.get("LM_DBC_DIR", os.path.join(HERE, "..", "dbc"))
+ADDON_DIR = os.environ.get("LM_ADDON_DIR", os.path.join(HERE, "..", "WillScarlet_LoreMaster"))
+OUT = os.path.join(ADDON_DIR, "Data.lua")
+OUT_ZONES = os.path.join(ADDON_DIR, "Zones.lua")
+
+TBC_MAPS = {269, 585, 532, 534, 540, 542, 543, 544, 545, 546, 547, 548, 550, 552, 553, 554, 555, 556, 557, 558, 560, 564, 565, 568, 580}
+WOTLK_MIN = 574
+
+
+# encounters that are several creatures under one name
+ALIASES = {
+    "The Four Horsemen": ["Thane Korth'azz", "Lady Blaumeux", "Sir Zeliek", "Highlord Mograine"],
+    "Twin Emperors": ["Emperor Vek'lor", "Emperor Vek'nilash"],
+    "Eredar Twins": ["Lady Sacrolash", "Grand Warlock Alythess"],
+    "Silithid Royalty": ["Lord Kri", "Vem", "Princess Yauj"],
+    "Val'kyr Twins": ["Fjola Lightbane", "Eydis Darkbane"],
+    "Northrend Beasts": ["Gormok the Impaler", "Acidmaw", "Dreadscale", "Icehowl"],
+}
+
+
+# typical character level of each instance (what the journal lists and sorts by); edit here if one is off
+LEVELS = {
+    # classic dungeons
+    389: 15, 36: 19, 43: 18, 33: 22, 48: 24, 34: 24, 90: 28, 47: 30, 189: 36, 129: 40, 70: 40, 209: 46, 349: 48, 109: 52, 230: 55, 229: 60, 289: 60, 329: 60, 429: 58,
+    # classic raids (Onyxia and Naxxramas were rescaled to 80 in 3.x)
+    309: 60, 409: 60, 469: 60, 509: 60, 531: 60, 249: 80, 533: 80,
+    # burning crusade dungeons
+    543: 60, 542: 61, 547: 62, 546: 63, 557: 64, 558: 65, 560: 66, 556: 67, 555: 70, 540: 70, 545: 70, 553: 70, 554: 69, 552: 70, 269: 70, 585: 70,
+    # burning crusade raids
+    532: 70, 565: 70, 544: 70, 548: 70, 550: 70, 534: 70, 564: 70, 568: 70, 580: 70,
+    # wrath dungeons
+    574: 70, 576: 71, 601: 72, 619: 73, 600: 74, 608: 75, 604: 76, 599: 77, 602: 79, 575: 79, 578: 79, 595: 79, 650: 80, 632: 80, 658: 80, 668: 80,
+    # wrath raids
+    615: 80, 616: 80, 624: 80, 603: 80, 649: 80, 631: 80, 724: 80,
+}
+# progression order inside one level (dungeons first, then raids, each from easiest to the final one); anything not listed sorts last by name
+ORDER = [
+    389, 36, 43, 33, 48, 34, 90, 47, 189, 129, 70, 209, 349, 109, 230, 229, 289, 329, 429,
+    309, 509, 409, 469, 531,
+    543, 542, 547, 546, 557, 558, 560, 556, 554, 555, 540, 545, 553, 552, 269, 585,
+    532, 565, 544, 548, 550, 534, 564, 568, 580,
+    574, 576, 601, 619, 600, 608, 604, 599, 602, 575, 578, 595, 650, 632, 658, 668,
+    533, 615, 616, 624, 603, 649, 249, 631, 724,
+]
+WRATH_RAIDS_OF_OLD = {533}   # Naxxramas: listed with the Wrath content it is now
+
+
+def expansion(map_id):
+    if map_id in WRATH_RAIDS_OF_OLD:
+        return 3
+    if map_id in TBC_MAPS:
+        return 2
+    return 3 if map_id >= WOTLK_MIN else 1
+
+
+def sql(query):
+    r = subprocess.run(["mysql", "-u" + os.environ.get("LM_MYSQL_USER", "acore"), "-p" + os.environ.get("LM_MYSQL_PASSWORD", "acore"), "-h" + os.environ.get("LM_MYSQL_HOST", "127.0.0.1"), os.environ.get("LM_MYSQL_DB", "acore_world"), "-N", "-B", "-e", query], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(r.stderr)
+    return [line.split("\t") for line in r.stdout.splitlines()]
+
+
+_EQ = None
+
+
+def everyquest():
+    """-> {quest id: zone id} of the stock 3.3.5 quests, read from the EveryQuest addon (LM_EQ_DIR). {} when it is not there.
+    EveryQuest is the authority for WHICH quests the Zones tab lists and which zone they are in; AtlasQuest is the authority for the dungeon quests."""
+    global _EQ
+    if _EQ is not None:
+        return _EQ
+    _EQ = {}
+    for fn in glob.glob(os.path.join(EQ, "EveryQuest_*", "*.lua")):
+        zone = None
+        for line in open(fn, encoding="utf-8-sig", errors="replace"):
+            mz = re.match(r"\s*\[(-?\d+)\]\s*=\s*\{\s*$", line)
+            if mz:
+                zone = int(mz.group(1))
+                continue
+            mi = re.search(r'\["id"\]\s*=\s*(\d+)', line)
+            if mi and zone is not None:
+                _EQ.setdefault(int(mi.group(1)), zone)
+    if not _EQ:
+        print("WARNING: no EveryQuest data under %s: the zone lists fall back to the server database alone" % EQ)
+    return _EQ
+
+
+_DEAD = None
+
+
+def dead_quests():
+    """quest ids nothing can start AND nothing can take in: no creature / object / item starts them, no script offers them (smart_scripts OFFER_QUEST, a QUEST_START
+    spell), no earlier quest leads to them (PrevQuestID / NextQuestID / RewardNextQuest, followed along the chain), and no NPC or object takes them in. They cannot be
+    done on this server (the leftover "Revered Among the Cenarion Expedition" quests, "Warrior Training", ...), so the journal leaves them out.
+    A quest that has a turn-in but no giver stays: the game may start it some other way (area trigger, script) and the turn-in is worth showing."""
+    global _DEAD
+    if _DEAD is not None:
+        return _DEAD
+    ints = lambda q: {int(r[0]) for r in sql(q) if r and r[0].isdigit()}
+    roots = ints("SELECT quest FROM creature_queststarter") | ints("SELECT quest FROM gameobject_queststarter") | ints("SELECT startquest FROM item_template WHERE startquest > 0") \
+        | ints("SELECT action_param1 FROM smart_scripts WHERE action_type = 7 AND action_param1 > 0")
+    for k in (1, 2, 3):
+        roots |= ints("SELECT EffectMiscValue_%d FROM spell_dbc WHERE Effect_%d = 150 AND EffectMiscValue_%d > 0" % (k, k, k))
+    parents = defaultdict(set)
+    for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0"):
+        parents[int(q_)].add(int(p_))
+    for q_, n_ in sql("SELECT ID, NextQuestID FROM quest_template_addon WHERE NextQuestID > 0"):
+        parents[int(n_)].add(int(q_))
+    for q_, n_ in sql("SELECT ID, RewardNextQuest FROM quest_template WHERE RewardNextQuest > 0"):
+        parents[int(n_)].add(int(q_))
+    ok, changed = set(roots), True
+    while changed:
+        changed = False
+        for q_, ps in parents.items():
+            if q_ not in ok and any(p_ in ok for p_ in ps):
+                ok.add(q_)
+                changed = True
+    ends = ints("SELECT quest FROM creature_questender") | ints("SELECT quest FROM gameobject_questender")
+    _DEAD = {int(r[0]) for r in sql("SELECT ID FROM quest_template")} - ok - ends
+    # ...unless the STOCK 3.3.5 quest list says the quest exists: EveryQuest (LM_EQ_DIR) lists the quests of the real game. AzerothCore may
+    # simply lack the giver (a script, a flight, an event starts it), so such a quest stays in the journal. Only quests that neither the data nor the stock list know are hidden.
+    stock = set()
+    for fn in glob.glob(os.path.join(EQ, "EveryQuest_*", "*.lua")):
+        stock |= {int(x) for x in re.findall(r'\["id"\]\s*=\s*(\d+)', open(fn, encoding="utf-8-sig", errors="replace").read())}
+    if not stock:
+        print("WARNING: no EveryQuest data under %s: quests with no giver are hidden WITHOUT checking the stock list" % EQ)
+    _DEAD -= stock
+    print("quests no giver / turn-in anywhere and not in the stock EveryQuest list (hidden): %d" % len(_DEAD))
+    return _DEAD
+
+
+def dbc(name):
+    d = open(os.path.join(DBC, name), "rb").read()
+    magic, n, f, rs, ss = struct.unpack("<4sIIII", d[:20])
+    assert magic == b"WDBC"
+    rows, strs = d[20:20 + n * rs], d[20 + n * rs:]
+
+    def s(off):
+        return strs[off:strs.index(b"\0", off)].decode("utf8", "replace")
+    return [struct.unpack_from("<%dI" % f, rows, i * rs) for i in range(n)], s
+
+
+# "Learn to Ride in ...": no giver, started by an item (Riding Training Pamphlet) that comes in the mail. Not listed
+RIDING_PAMPHLET_RACES = {14079: 1, 14083: 4, 14084: 64, 14085: 8, 14082: 1024, 14086: 2, 14087: 32, 14088: 128, 14089: 16, 14081: 512}   # human, dwarf, gnome, night elf, draenei, orc, tauren, troll, undead, blood elf
+
+
+def lua(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "\\n") + '"'
+
+
+_OBJ = {}
+def objectives(qid, fallback=""):
+    """The quest's real objectives, as the game's quest window shows them: one line per requirement (Kill N <creature>, Use <object>,
+    Collect N <item>); for a quest without any (go and talk to X ...) the objective text, whole and not cut. Empty string when the database has nothing; then `fallback` is returned."""
+    if not _OBJ:
+        names_c = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM creature_template")}
+        names_g = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM gameobject_template")}
+        names_i = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM item_template")}
+        cols = ("ID, REPLACE(REPLACE(LogDescription, CHAR(10), ' '), CHAR(13), ' '), "
+                + ", ".join("RequiredNpcOrGo%d, RequiredNpcOrGoCount%d, ObjectiveText%d" % (i, i, i) for i in range(1, 5)) + ", "
+                + ", ".join("RequiredItemId%d, RequiredItemCount%d" % (i, i) for i in range(1, 7)))
+        for r in sql("SELECT " + cols + " FROM quest_template"):
+            lines = []
+            for i in range(4):
+                e, n, txt = int(r[2 + i * 3]), int(r[3 + i * 3]), r[4 + i * 3]
+                if not e:
+                    continue
+                name = names_c.get(e, "creature %d" % e) if e > 0 else names_g.get(-e, "object %d" % -e)
+                what = txt or name
+                if e > 0:
+                    lines.append("Kill %s%s" % ("%d " % n if n > 1 else "", what) if not txt else "%s%s" % (what, " (%d)" % n if n > 1 else ""))
+                else:
+                    lines.append("Use %s%s" % (what, " (%d)" % n if n > 1 else ""))
+            for i in range(6):
+                it, n = int(r[14 + i * 2]), int(r[15 + i * 2])
+                if it:
+                    lines.append("Collect %s%s" % ("%d " % n if n > 1 else "", names_i.get(it, "item %d" % it)))
+            _OBJ[int(r[0])] = "\n".join(lines or ([r[1].strip()] if r[1].strip() else []))   # the requirements when there are any, else the objective text
+    return _OBJ.get(int(qid), "") or fallback
+
+
+EQ = os.environ.get("LM_EQ_DIR", os.path.join(HERE, "..", "sources"))   # a copy of EveryQuest (a list of the stock quests; read only)
+ATLAS = os.environ.get("LM_ATLAS_DIR", os.path.join(HERE, "..", "sources"))   # a copy of the Atlas addons (read only)
+COLORS = {"YELLOW", "WHITE", "RED", "BLUE", "GREEN", "ORANGE", "GREY", "LBLUE", "ORNG", "PURP", "GOLD", "BLUE2", "LIGHTBLUE", "ORANGE2"}
+
+# AtlasQuest instance caption -> map id (several wings share one map)
+AQ_MAPS = {
+    "Deadmines": 36, "Wailing Caverns": 43, "Ragefire Chasm": 389, "Uldaman": 70, "Blackrock Depths": 230, "Blackwing Lair": 469,
+    "Blackfathom Deeps": 48, "Blackrock Spire (Lower)": 229, "Blackrock Spire (Upper)": 229, "Dire Maul (East)": 429, "Dire Maul (North)": 429,
+    "Dire Maul (West)": 429, "Maraudon": 349, "Molten Core": 409, "Onyxias Lair": 249, "Razorfen Downs": 129, "Razorfen Kraul": 47,
+    "SM: Library": 189, "SM: Armory": 189, "SM: Cathedral": 189, "SM: Graveyard": 189, "Scholomance": 289, "Shadowfang Keep": 33, "Stratholme": 329,
+    "Ruins of Ahn'Qiraj": 509, "The Stockade": 34, "The Sunken Temple": 109, "Temple of Ahn'Qiraj": 531, "Zul'Farrak": 209, "Zul'Gurub": 309,
+    "Gnomeregan": 90, "HFC: Ramparts": 543, "HFC: The Blood Furnace": 542, "HFC: Shattered Halls": 540, "HFC: Magtheridon's Lair": 544,
+    "CR: The Slave Pens": 547, "CR: The Steamvault": 545, "CR: The Underbog": 546, "Auch: Auchenai Crypts": 558, "Auch: Mana Tombs": 557,
+    "Auch: Sethekk Halls": 556, "Auch: Shadow Labyrinth": 555, "CR: Serpentshrine Cavern": 548, "CoT: Black Morass": 269, "CoT: Mount Hyjal": 534,
+    "CoT: Old Hillsbrad": 560, "Gruul's Lair": 565, "Karazhan": 532, "TK: The Arcatraz": 552, "TK: The Botanica": 553, "TK: The Mechanar": 554,
+    "TK: The Eye": 550, "Black Temple": 564, "Zul'Aman": 568, "Magisters' Terrace": 585, "Sunwell Plateau": 580, "CoT: Stratholme Past": 595,
+    "Utgarde Keep": 574, "Utgarde Pinnacle": 575, "The Nexus: The Nexus": 576, "The Nexus: The Oculus": 578, "The Nexus: The Eye of Eternity": 616,
+    "Azjol-Nerub": 601, "Ahn'kahet: The Old Kingdom": 619, "Ulduar: Halls of Stone": 599, "Ulduar: Halls of Lightning": 602,
+    "The Obsidian Sanctum": 615, "Drak'Tharon Keep": 600, "Gundrak": 604, "The Violet Hold": 608, "Naxxramas": 533, "Vault of Archavon": 624,
+    "Ulduar": 603, "Trial of the Champion": 650, "Trial of the Crusader": 649, "Forge of Souls": 632, "Pit of Saron": 658,
+}
+
+
+def lua_str(rhs):
+    """the text of a Lua string expression like  \"a\"..YELLOW.."b"  (color constants dropped); returns (text, identifier) - identifier when the value is a bare name"""
+    out, i, ident = [], 0, None
+    rhs = rhs.strip()
+    if rhs and (rhs[0].isalpha() or rhs[0] == "_") and '"' not in rhs and ".." not in rhs:
+        return None, rhs.rstrip(";").strip()
+    while i < len(rhs):
+        c = rhs[i]
+        if c == '"':
+            j = i + 1
+            buf = []
+            while j < len(rhs) and rhs[j] != '"':
+                if rhs[j] == "\\" and j + 1 < len(rhs):
+                    nxt = rhs[j + 1]
+                    buf.append({"n": "\n", '"': '"', "\\": "\\"}.get(nxt, nxt))
+                    j += 2
+                else:
+                    buf.append(rhs[j]); j += 1
+            out.append("".join(buf)); i = j + 1
+        elif rhs.startswith("--", i):
+            break
+        elif c.isalpha() or c == "_":
+            j = i
+            while j < len(rhs) and (rhs[j].isalnum() or rhs[j] == "_"):
+                j += 1
+            i = j
+        else:
+            i += 1
+    return "".join(out), None
+
+
+def parse_lua_vars(path):
+    env = {}
+    for line in open(path, encoding="utf8", errors="replace"):
+        if "=" not in line or line.startswith("--") or line.startswith("\t"):
+            continue
+        key, _, rhs = line.partition("=")
+        key = key.strip()
+        if not key.replace("_", "").isalnum():
+            continue
+        env[key] = rhs.strip()
+    return env
+
+
+def atlas_quests():
+    """-> {map id: [quest dict]} from AtlasQuest (localization.en, QuestIDs, Items); Alliance (faction 1) and Horde (faction 2); the same quest for both = faction 0"""
+    base = os.path.join(ATLAS, "AtlasQuest")
+    loc = parse_lua_vars(os.path.join(base, "localization.en.lua"))
+    ids = parse_lua_vars(os.path.join(base, "AtlasQuest_QuestIDs.lua"))
+    items = parse_lua_vars(os.path.join(base, "AtlasQuest_Items.lua"))
+    cache = {}
+
+    def val(env, key, depth=0):
+        if key in cache and env is loc:
+            return cache[key]
+        raw = env.get(key)
+        if raw is None:
+            return None
+        text, ident = lua_str(raw)
+        if ident is not None and depth < 6:
+            return val(env, ident, depth + 1)
+        text = (text or "").strip()
+        return text
+    out = defaultdict(list)
+    insts = sorted({int(m.group(1)) for k in loc for m in [re_match(r"^Inst(\d+)Caption$", k)] if m})
+    for n in insts:
+        cap = val(loc, "Inst%dCaption" % n)
+        mid = AQ_MAPS.get(cap)
+        if not mid:
+            continue
+        q = 1
+        while True:
+            a_title = val(loc, "Inst%dQuest%d" % (n, q))
+            h_title = val(loc, "Inst%dQuest%d_HORDE" % (n, q))
+            if not a_title and not h_title:
+                if q > 40:
+                    break
+                q += 1
+                if q > 80:
+                    break
+                continue
+            built = {}
+            for fac, suffix in ((1, ""), (2, "_HORDE")):
+                title = val(loc, "Inst%dQuest%d%s" % (n, q, suffix))
+                if not title:
+                    continue
+                if title.lower().startswith("no quest") or title == "None":
+                    continue
+                title = re_sub(r"^\d+\.\s*", "", title)
+                qid = val(ids, "Inst%dQuest%d%s_QuestID" % (n, q, suffix))
+                if not qid and suffix:
+                    qid = val(ids, "Inst%dQuest%d_QuestID" % (n, q))
+                rewards = []
+                for k in range(1, 9):
+                    r = val(items, "Inst%dQuest%dID%d%s" % (n, q, k, suffix))
+                    if r and r.isdigit():
+                        rewards.append(int(r))
+                level = val(loc, "Inst%dQuest%d%s_Level" % (n, q, suffix)) or ""
+                attain = val(loc, "Inst%dQuest%d%s_Attain" % (n, q, suffix)) or ""
+                built[fac] = {"id": int(qid) if qid and qid.isdigit() else 0, "title": title,
+                              "level": int(level) if level.isdigit() else 0, "attain": int(attain) if attain.isdigit() else 0,
+                              "loc": val(loc, "Inst%dQuest%d%s_Location" % (n, q, suffix)) or "",
+                              "aim": val(loc, "Inst%dQuest%d%s_Aim" % (n, q, suffix)) or "",
+                              "note": val(loc, "Inst%dQuest%d%s_Note" % (n, q, suffix)) or "",
+                              "pre": val(loc, "Inst%dQuest%d%s_Prequest" % (n, q, suffix)) or "",
+                              "fol": val(loc, "Inst%dQuest%d%s_Folgequest" % (n, q, suffix)) or "",
+                              "rewards": rewards, "cap": cap}
+            if 1 in built and 2 in built and built[1]["id"] and built[1]["id"] == built[2]["id"]:
+                built[1]["faction"] = 0
+                out[mid].append(built[1])
+            else:
+                for fac, d in built.items():
+                    d["faction"] = fac
+                    out[mid].append(d)
+            q += 1
+            if q > 80:
+                break
+    return out
+
+
+def re_match(p, s):
+    import re
+    return re.match(p, s)
+
+
+def re_sub(p, r, s):
+    import re
+    return re.sub(p, r, s)
+
+
+def atlasloot_tables():
+    """-> ({table name: {item id: chance string}}, {instance key: [boss table names]}) from the AtlasLoot addons"""
+    import re
+    tables, sections = {}, {}
+    for rel in ("AtlasLoot_WrathoftheLichKing/wrathofthelichking.lua", "AtlasLoot_BurningCrusade/burningcrusade.lua", "AtlasLoot_OriginalWoW/originalwow.lua"):
+        text = open(os.path.join(ATLAS, rel), encoding="utf8", errors="replace").read()
+        for m in re.finditer(r'AtlasLoot_Data\["(\w+)"\]\s*=\s*\{(.*?)\n\s*\};', text, re.S):
+            items = {}
+            for im in re.finditer(r'\{\s*\d+\s*,\s*(\d+)\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"[^"]*"(?:\s*,\s*"[^"]*"\s*,\s*"([^"]*)")?', m.group(2)):
+                if int(im.group(1)) > 0:
+                    items[int(im.group(1))] = im.group(2) or ""
+            tables[m.group(1)] = items
+            # classic style: one table holds several bosses, each started by a header row naming the boss
+            cur = None
+            for line in m.group(2).splitlines():
+                hm = re.search(r'\{\s*\d+\s*,\s*0\s*,\s*"[^"]*"\s*,\s*"=q6="\s*\.\.\s*BabbleBoss\["([^"]+)"\]', line)
+                if hm:
+                    cur = hm.group(1)
+                    sections.setdefault(m.group(1), {}).setdefault(cur, {})
+                    continue
+                if re.search(r'\{\s*\d+\s*,\s*0\s*,', line):
+                    cur = None
+                    continue
+                im = re.search(r'\{\s*\d+\s*,\s*(\d+)\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"[^"]*"(?:\s*,\s*"[^"]*"\s*,\s*"([^"]*)")?', line)
+                if cur and im and int(im.group(1)) > 0:
+                    sections[m.group(1)][cur][int(im.group(1))] = im.group(2) or ""
+    layout = open(os.path.join(ATLAS, "AtlasLoot/AtlasLayout/instances.en.lua"), encoding="utf8", errors="replace").read()
+    layout = layout[layout.index("AtlasLootBossButtons = {"):]
+    bosses = {}
+    for m in re.finditer(r'^    (\w+) = \{(.*?)\n\s*\};', layout, re.M | re.S):
+        names = []
+        for n in re.findall(r'"(\w+)"', m.group(2)):
+            if n and n not in names and "Trash" not in n and n in tables:
+                names.append(n)
+        bosses[m.group(1)] = names
+    return tables, bosses, sections
+
+
+LOOT_KEYS = {
+    574: "UtgardeKeep", 575: "UtgardePinnacle", 576: "TheNexus", 578: "TheOculus", 616: "TheEyeOfEternity", 601: "AzjolNerub", 619: "AhnKahet",
+    599: "UlduarHallsofStone", 602: "UlduarHallsofLightning", 615: "ObsidianSanctum", 600: "DrakTharonKeep", 604: "Gundrak", 608: "VioletHold",
+    533: "Naxxramas", 624: "VaultOfArchavon", 603: "UlduarA UlduarB UlduarC UlduarD UlduarE", 650: "TrialOfTheChampion", 649: "TrialOfTheCrusader",
+    632: "FHTheForgeOfSouls", 658: "FHPitOfSaron", 668: "FHHallsOfReflection", 631: "IcecrownCitadelA IcecrownCitadelB IcecrownCitadelC",
+    724: "RubySanctum", 595: "CoTOldStratholme", 585: "MagistersTerrace", 580: "SunwellPlateau", 568: "ZulAman",
+    564: "BlackTempleStart BlackTempleBasement BlackTempleTop", 565: "GruulsLair", 532: "KarazhanEnt KarazhanStart KarazhanEnd", 534: "CoTHyjal",
+    560: "CoTOldHillsbrad", 269: "CoTBlackMorass", 558: "AuchAuchenaiCrypts", 557: "AuchManaTombs", 556: "AuchSethekkHalls", 555: "AuchShadowLabyrinth",
+    547: "CFRTheSlavePens", 545: "CFRTheSteamvault", 546: "CFRTheUnderbog", 548: "CFRSerpentshrineCavern", 543: "HCHellfireRamparts",
+    542: "HCBloodFurnace", 540: "HCTheShatteredHalls", 544: "HCMagtheridonsLair", 552: "TempestKeepArcatraz", 553: "TempestKeepBotanica",
+    554: "TempestKeepMechanar", 550: "TempestKeepTheEye", 36: "TheDeadmines", 43: "WailingCaverns", 389: "RagefireChasm", 70: "Uldaman",
+    230: "BlackrockDepths", 469: "BlackwingLair", 48: "BlackfathomDeeps", 229: "BlackrockSpireLower BlackrockSpireUpper",
+    429: "DireMaulEast DireMaulNorth DireMaulWest", 349: "Maraudon", 409: "MoltenCore", 249: "OnyxiasLair", 129: "RazorfenDowns", 47: "RazorfenKraul",
+    189: "SMArmory SMCathedral SMGraveyard SMLibrary", 289: "Scholomance", 33: "ShadowfangKeep", 329: "Stratholme", 509: "TheRuinsofAhnQiraj",
+    34: "TheStockade", 109: "TheSunkenTemple", 531: "TheTempleofAhnQiraj", 209: "ZulFarrak", 309: "ZulGurub", 90: "Gnomeregan",
+}
+
+
+def best_table(boss_parts, key_names, bosses_by_key, tables, sections, inst_name):
+    """the AtlasLoot boss table (or classic boss section) of this instance that fits the boss best -> (kind, name, section, score)"""
+    from difflib import SequenceMatcher
+    inst_words = {norm(w) for w in inst_name.replace(":", " ").split()}
+    stop = {"the", "lord", "king", "prince", "captain", "general", "grand", "high", "elder", "baron", "master", "warlord", "emperor", "dread", "blackheart"}
+
+    def token_score(token, name):
+        if token in name:
+            return 1.0
+        n = len(token)
+        return max((SequenceMatcher(None, token, name[i:i + n + 1]).ratio() for i in range(0, max(1, len(name) - n + 1))), default=0.0)
+    best = (None, None, None, 0.0)
+    cand_tables = []
+    for key in key_names:
+        cand_tables += bosses_by_key.get(key, [])
+    # 1. classic sections named after the boss
+    for tname in cand_tables:
+        for sec in sections.get(tname, {}):
+            sn = norm(sec)
+            for part in boss_parts:
+                pn = norm(part)
+                sc = 1.0 if (pn == sn) else (0.95 if (pn in sn or sn in pn) and min(len(pn), len(sn)) >= 5 else SequenceMatcher(None, pn, sn).ratio())
+                if sc > best[3]:
+                    best = ("section", tname, sec, sc)
+    if best[3] >= 0.85:
+        return best
+    # 2. a table whose name carries a word of the boss name
+    for tname in cand_tables:
+        tn = norm(tname)
+        for part in boss_parts:
+            for w in part.replace("'", "").replace("-", " ").split():
+                nw = norm(w)
+                if len(nw) < 4 or nw in stop or nw in inst_words:
+                    continue
+                sc = token_score(nw, tn)
+                if sc > best[3] and sc >= 0.8 and sc >= best[3]:
+                    best = ("table", tname, None, sc)
+    return best
+
+
+def norm(x):
+    return "".join(c for c in x.lower() if c.isalnum())
+
+
+def zone_locator():
+    """-> locate(map, x, y) = name of the overworld zone (or "") a world position is in"""
+    area_rows, area_s = dbc("AreaTable.dbc")
+    zones = {r[0]: (area_s(r[11]), r[1]) for r in area_rows if r[2] == 0 and r[1] in (0, 1, 530, 571)}
+    capitals = {r[0] for r in area_rows if r[3] & 0x200000}   # AREA_FLAG_CAPITAL
+    wma_rows, _ = dbc("WorldMapArea.dbc")
+    boxes = []
+    for r in wma_rows:
+        L, R, T, B = struct.unpack("<4f", struct.pack("<4I", r[4], r[5], r[6], r[7]))
+        if r[2] in zones and r[1] == zones[r[2]][1] and L != R and T != B:
+            boxes.append((abs((L - R) * (T - B)), zones[r[2]][0], r[1], L, R, T, B, r[2]))
+    boxes.sort()
+    zone_pts = defaultdict(list)
+    for m_, z_, x_, y_ in sql("SELECT map, zoneId, position_x, position_y FROM creature WHERE zoneId > 0"):
+        zone_pts[(int(m_), int(z_))].append((float(x_), float(y_)))
+
+    conts = {}   # map id -> continent rectangle (the WorldMapArea row without an area)
+    for r in wma_rows:
+        L, R, T, B = struct.unpack("<4f", struct.pack("<4I", r[4], r[5], r[6], r[7]))
+        if r[2] == 0 and r[1] in (0, 1, 530, 571) and L != R and T != B and r[1] not in conts:
+            conts[r[1]] = (L, R, T, B)
+    # a few zones live on the Outland map but are drawn on Kalimdor / the Eastern Kingdoms (Eversong, Ghostlands, Azuremyst, ...): WorldMapTransforms moves them
+    flt = lambda v: struct.unpack("<f", struct.pack("<I", v))[0]
+    transforms = []
+    for r in dbc("WorldMapTransforms.dbc")[0]:
+        if r[1] == 530 and r[6] in (0, 1):
+            x1, y1, x2, y2 = flt(r[2]), flt(r[3]), flt(r[4]), flt(r[5])
+            transforms.append((min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2), r[6], flt(r[7]), flt(r[8])))
+    shown = {}   # (map, zone name) -> (the map it is drawn on, L, R, T, B in that map's coordinates)
+    for _, name, bm, L, R, T, B, area in boxes:
+        dm, dL, dR, dT, dB = bm, L, R, T, B
+        if bm == 530:
+            cx_, cy_ = (T + B) / 2, (L + R) / 2
+            for x0, x1, y0, y1, newmap, ox, oy in transforms:
+                if x0 <= cx_ <= x1 and y0 <= cy_ <= y1:
+                    dm, dL, dR, dT, dB = newmap, L + oy, R + oy, T + ox, B + ox
+                    break
+        shown[(bm, name)] = (dm, dL, dR, dT, dB)
+    zone_box = shown
+    land = {}   # map id -> bounding box of all the zone rectangles drawn on it = the extent of the land (what the world map's hover outline of a continent covers)
+    for dm, dL, dR, dT, dB in shown.values():
+        l0 = land.get(dm, (dL, dR, dT, dB))
+        land[dm] = (max(l0[0], dL), min(l0[1], dR), max(l0[2], dT), min(l0[3], dB))
+
+    def to_continent(m, name, xp, yp):
+        """a position given in % of a zone's map -> in % of its continent's map (None when unknown)"""
+        if (m, name) not in shown or shown[(m, name)][0] not in conts:
+            return None
+        dm, L, R, T, B = shown[(m, name)]
+        wy, wx = L - xp / 100 * (L - R), T - yp / 100 * (T - B)
+        CL, CR, CT, CB = conts[dm]
+        cx, cy = (CL - wy) / (CL - CR) * 100, (CT - wx) / (CT - CB) * 100
+        return (cx, cy) if 0 <= cx <= 100 and 0 <= cy <= 100 else None
+
+    def to_land(m, name, xp, yp):
+        if (m, name) not in shown or shown[(m, name)][0] not in land:
+            return None
+        dm, L, R, T, B = shown[(m, name)]
+        wy, wx = L - xp / 100 * (L - R), T - yp / 100 * (T - B)
+        LL, LR, LT, LB = land[dm]
+        lx, ly = (LL - wy) / (LL - LR) * 100, (LT - wx) / (LT - LB) * 100
+        return (lx, ly) if -1 <= lx <= 101 and -1 <= ly <= 101 else None
+
+    def locate_xy(m, x, y):
+        """-> (zone name, x %, y %) on that zone's map, or ("", 0, 0)"""
+        cands = [(area, name, L, R, T, B) for _, name, bm, L, R, T, B, area in boxes if bm == m and 0 <= (L - y) / (L - R) <= 1 and 0 <= (T - x) / (T - B) <= 1]
+        if not cands:
+            return "", 0.0, 0.0
+        city = [c for c in cands if c[0] in capitals]
+        if city:
+            c = city[0]   # a capital city lies inside a larger zone's rectangle
+        else:
+            def dist(c):
+                pts = zone_pts.get((m, c[0]), [])
+                return min(((px - x) ** 2 + (py - y) ** 2 for px, py in pts), default=1e18)
+            c = min(cands, key=dist)
+        return c[1], (c[2] - y) / (c[2] - c[3]) * 100, (c[4] - x) / (c[4] - c[5]) * 100
+
+    def locate(m, x, y):
+        return locate_xy(m, x, y)[0]
+    locate.xy = locate_xy
+    def locate_in(m, name, x, y, tol=1):
+        """-> (x %, y %) of a world position on the map of the zone called `name` (used where the zone was fixed by hand), or None"""
+        for _, nm_, bm, L, R, T, B, area in boxes:
+            if nm_ == name and bm == m:
+                xp, yp = (L - y) / (L - R) * 100, (T - x) / (T - B) * 100
+                if -tol <= xp <= 100 + tol and -tol <= yp <= 100 + tol:
+                    return min(max(xp, 1.0), 99.0), min(max(yp, 1.0), 99.0)
+        return None
+    locate.xy_in = locate_in
+    locate.cont = to_continent
+    locate.land = to_land
+    locate.names = {}
+    for _, name, bm, *_rest in boxes:
+        locate.names.setdefault(name, bm)
+    return locate
+
+
+PREFERRED_DOOR = {329: 2216}   # an instance with two doors: the areatrigger of the main one (Stratholme: main gate, not the service gate)
+DOOR_BY_HAND = {608: ("Dalaran", 66.7, 68.4)}   # Violet Hold: Dalaran has no map rectangle in the client data, so the door is placed by hand (x %, y %)
+ENTRANCE_POS = {}   # instance map id -> (map, x, y) of the door, filled by instance_zones()
+
+
+def instance_zones():
+    """map id of an instance -> name of the overworld zone its entrance is in (areatrigger_teleport + AreaTrigger.dbc, located on the zone maps)"""
+    locate = zone_locator()
+    trig_rows, _ = dbc("AreaTrigger.dbc")
+    trig = {r[0]: (r[1], struct.unpack("<f", struct.pack("<I", r[2]))[0], struct.unpack("<f", struct.pack("<I", r[3]))[0]) for r in trig_rows}
+    out = {}
+    for tid, target in sql("SELECT ID, target_map FROM areatrigger_teleport"):
+        tid, target = int(tid), int(target)
+        if tid not in trig or target in out:
+            continue
+        if target in PREFERRED_DOOR and tid != PREFERRED_DOOR[target]:
+            continue
+        m, x, y = trig[tid]
+        if m == target:
+            continue
+        zone = locate(m, x, y)
+        if zone:
+            out[target] = zone
+            ENTRANCE_POS[target] = (m, x, y)
+        elif target in ENTRANCE_OVERRIDES:
+            ENTRANCE_POS.setdefault(target, (m, x, y))   # a door just outside every zone map: the zone is set by hand, the position is still the real one
+    out.update(ENTRANCE_OVERRIDES)
+    return out
+
+
+# the zone rectangles overlap, so a few entrances land in a neighbouring zone: fixed by hand (map id -> zone name)
+ENTRANCE_OVERRIDES = {43: "The Barrens", 47: "The Barrens", 129: "The Barrens", 249: "Dustwallow Marsh", 533: "Dragonblight", 469: "Burning Steppes", 509: "Silithus",
+                      230: "Burning Steppes", 229: "Burning Steppes", 409: "Burning Steppes",
+                      289: "Western Plaguelands", 608: "Dalaran", 604: "Zul'Drak", 565: "Blade's Edge Mountains"}
+
+
+def write_zones():
+    """Zones.lua: every overworld zone with its quests (not daily / repeatable), who starts them and where, prerequisite and follow-up titles"""
+    area_rows, area_s = dbc("AreaTable.dbc")
+    zones = {r[0]: (area_s(r[11]), r[1]) for r in area_rows if r[2] == 0 and r[1] in (0, 1, 530, 571)}
+    wma_rows, _ = dbc("WorldMapArea.dbc")
+    bounds = {}
+    for r in wma_rows:
+        fl = struct.unpack("<4f", struct.pack("<4I", r[4], r[5], r[6], r[7]))
+        if r[2] in zones and r[1] == zones[r[2]][1] and fl[0] != fl[1] and fl[2] != fl[3]:
+            bounds[r[2]] = fl   # left, right, top, bottom
+    q_rows = sql("SELECT q.ID, q.LogTitle, q.QuestSortID, q.MinLevel, q.QuestLevel, q.AllowableRaces, q.Flags, IFNULL(a.AllowableClasses,0), IFNULL(a.PrevQuestID,0), IFNULL(a.NextQuestID,0), IFNULL(a.SpecialFlags,0), "
+                 "q.RewardItem1, q.RewardItem2, q.RewardItem3, q.RewardItem4, q.RewardChoiceItemID1, q.RewardChoiceItemID2, q.RewardChoiceItemID3, q.RewardChoiceItemID4, q.RewardChoiceItemID5, q.RewardChoiceItemID6, "
+                 "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0"
+                 + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(everyquest())) if everyquest() else ""))
+    # a quest filed under a sub-area (Shadowglen, Northshire Valley, Sunstrider Isle, Coldarra, ...) belongs to the zone that holds it. Sub-areas named
+    # after an instance are left alone: those quests live under Dungeons
+    map_rows, map_s = dbc("Map.dbc")
+    inst_names = {map_s(r[5]) for r in map_rows if r[2] in (1, 2)}
+    area_parent = {r[0]: (r[2], area_s(r[11])) for r in area_rows}
+    def zone_of(a):
+        seen = 0
+        while a not in zones and a in area_parent and area_parent[a][0] and seen < 6:
+            if area_parent[a][1] in inst_names:
+                return a
+            a = area_parent[a][0]
+            seen += 1
+        return a
+    eq_zone = everyquest()
+    for r in q_rows:
+        r[2] = str(zone_of(int(r[2])))
+        if int(r[2]) not in zones and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
+            r[2] = str(eq_zone[int(r[0])])   # filed under a class / profession / odd sort in the database, but EveryQuest knows its zone
+    title = {}
+    for r in sql("SELECT ID, LogTitle FROM quest_template"):
+        title[int(r[0])] = r[1]
+    # starters with a spawn position inside the zone
+    cr_name = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM creature_template")}
+    go_name = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM gameobject_template")}
+    starters = defaultdict(list)   # quest -> [("c"/"g", entry)]
+    for e, q in sql("SELECT id, quest FROM creature_queststarter"):
+        starters[int(q)].append(("c", int(e)))
+    for e, q in sql("SELECT id, quest FROM gameobject_queststarter"):
+        starters[int(q)].append(("g", int(e)))
+    # which faction a quest belongs to: the faction of the creature that gives (or takes) it, passed on along the quest chain. Most of these quests have no race mask.
+    ft_rows, _ = dbc("FactionTemplate.dbc")
+    ft_enemy = {r[0]: r[5] for r in ft_rows}   # enemyGroup: 2 = Alliance, 4 = Horde
+    cr_faction = {int(r[0]): int(r[1]) for r in sql("SELECT entry, faction FROM creature_template")}
+
+    def creature_side(entry):
+        en = ft_enemy.get(cr_faction.get(entry, 0), 0)
+        if en & 4 and not en & 2:
+            return 1   # hostile to the Horde: an Alliance creature
+        if en & 2 and not en & 4:
+            return 2
+        return 0
+    qside = {}
+    ends = defaultdict(list)
+    for e, q in sql("SELECT id, quest FROM creature_questender"):
+        ends[int(q)].append(int(e))
+    for q in set(starters) | set(ends):
+        sides = {creature_side(e) for kind, e in starters.get(q, []) if kind == "c"} or {creature_side(e) for e in ends.get(q, [])}
+        sides.discard(0)
+        if len(sides) == 1:
+            qside[q] = sides.pop()
+    prevq = {int(r[0]): int(r[1]) for r in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0")}
+    for _ in range(12):
+        for q, pq in prevq.items():
+            if q not in qside and pq in qside:
+                qside[q] = qside[pq]
+    spawns = defaultdict(list)     # (kind, entry) -> [(map, x, y)]
+    for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM creature WHERE map IN (0,1,530,571)"):
+        spawns[("c", int(e))].append((int(m), float(x), float(y)))
+    for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM gameobject WHERE map IN (0,1,530,571)"):
+        spawns[("g", int(e))].append((int(m), float(x), float(y)))
+
+    item_start = {int(r[0]): r[1] for r in sql("SELECT startquest, name FROM item_template WHERE startquest > 0")}   # quests an item starts (the "Welcome!" gift vouchers, ...)
+
+    def ender_spot(qid, zone):
+        """the NPC that takes the quest in, inside this zone: (entry, x, y in zone percent) - the best place to show for a quest NO NPC gives"""
+        L, R, T, B = bounds[zone]
+        for e in ends.get(qid, []):
+            for m, x, y in spawns.get(("c", e), []):
+                if m != zones[zone][1]:
+                    continue
+                xp, yp = (L - y) / (L - R) * 100, (T - x) / (T - B) * 100
+                if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    return e, xp, yp
+        return None
+
+    def where(qid, zone):
+        if zone not in bounds:
+            return ""
+        L, R, T, B = bounds[zone]
+        for kind, e in starters.get(qid, []):
+            for m, x, y in spawns.get((kind, e), []):
+                if m != zones[zone][1]:
+                    continue
+                xp, yp = (L - y) / (L - R) * 100, (T - x) / (T - B) * 100
+                if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    return "%s (%.0f, %.0f)" % ((cr_name if kind == "c" else go_name).get(e, "?"), xp, yp)
+        for kind, e in starters.get(qid, []):
+            return (cr_name if kind == "c" else go_name).get(e, "")
+        # no NPC or object gives this quest: say what does (an item), and where it is handed in ("Welcome!" and "Warrior Training" had no location)
+        pre = (item_start[qid] + " (item)") if qid in item_start else "no NPC gives it"
+        if qid in RIDING_PAMPHLET_RACES:
+            pre = "Riding Training Pamphlet (arrives in the mail)"
+        sp = ender_spot(qid, zone)
+        if sp:
+            return "%s; hand in to %s (%.0f, %.0f)" % (pre, cr_name.get(sp[0], "?"), sp[1], sp[2])
+        return pre + (" in the server data" if qid not in item_start else "")
+    same_q = defaultdict(list)   # (title, zone) -> quest ids: a quest the game keeps in two versions
+    for r in q_rows:
+        same_q[(re.sub(r'\s*\.\.\.$', '', r[1].strip()).lower(), int(r[2]))].append(int(r[0]))
+    # the same quest kept once per zone / giver (Report to Kadrak 6541 from the Barrens, 6542 from Stonetalon): same title AND the same quest after it
+    # (RewardNextQuest). Doing one of them is doing the other: they are alternatives of each other even though they are filed under different zones
+    rnext = {int(a_): int(b_) for a_, b_ in sql("SELECT ID, RewardNextQuest FROM quest_template WHERE RewardNextQuest > 0")}
+    same_next = defaultdict(list)
+    for r in q_rows:
+        if int(r[0]) in rnext:
+            same_next[(re.sub(r'\s*\.\.\.$', '', r[1].strip()).lower(), rnext[int(r[0])])].append(int(r[0]))
+    locate_z = zone_locator()
+
+    def where_xy(qid, zone):
+        if zone not in bounds:
+            return ""
+        L, R, T, B = bounds[zone]
+        for kind, e in starters.get(qid, []):
+            for m, x, y in spawns.get((kind, e), []):
+                if m != zones[zone][1]:
+                    continue
+                xp, yp = (L - y) / (L - R) * 100, (T - x) / (T - B) * 100
+                if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    c = locate_z.cont(zones[zone][1], zones[zone][0], xp, yp)
+                    ld = locate_z.land(zones[zone][1], zones[zone][0], xp, yp)
+                    return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[zone][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+        # the giver stands in ANOTHER zone than the one the quest is filed under (Befouled by Satyr is filed under Orgrimmar, Takata Steelblade is in Desolace):
+        # pin it on the zone the giver is really in (the zone whose map rectangle holds the spawn closest to its middle)
+        best = None
+        for kind, e in starters.get(qid, []):
+            for m, x, y in spawns.get((kind, e), []):
+                for z2, (L2, R2, T2, B2) in bounds.items():
+                    if z2 == zone or zones[z2][1] != m:
+                        continue
+                    xp, yp = (L2 - y) / (L2 - R2) * 100, (T2 - x) / (T2 - B2) * 100
+                    if 0 <= xp <= 100 and 0 <= yp <= 100:
+                        off = abs(xp - 50) + abs(yp - 50)
+                        if best is None or off < best[0]:
+                            best = (off, z2, xp, yp)
+        if best:
+            _, z2, xp, yp = best
+            c = locate_z.cont(zones[z2][1], zones[z2][0], xp, yp)
+            ld = locate_z.land(zones[z2][1], zones[z2][0], xp, yp)
+            return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[z2][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+        if not starters.get(qid):   # nobody gives it: put the pin where it is handed in
+            sp = ender_spot(qid, zone)
+            if sp:
+                xp, yp = sp[1], sp[2]
+                c = locate_z.cont(zones[zone][1], zones[zone][0], xp, yp)
+                ld = locate_z.land(zones[zone][1], zones[zone][0], xp, yp)
+                return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[zone][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+        return ""
+    # quests nothing in the database can start (no giver, no starting item, no earlier quest that leads to them) and that have no real level: left-over
+    # Cataclysm quests (Tablets of the Earth, Twilight's Hammer, ...)
+    roots = {int(r[0]) for r in sql("SELECT quest FROM creature_queststarter")} | {int(r[0]) for r in sql("SELECT quest FROM gameobject_queststarter")} \
+        | {int(r[0]) for r in sql("SELECT startquest FROM item_template WHERE startquest > 0")}
+    parents = defaultdict(set)
+    for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0"):
+        parents[int(q_)].add(int(p_))
+    for q_, n_ in sql("SELECT ID, NextQuestID FROM quest_template_addon WHERE NextQuestID > 0"):
+        parents[int(n_)].add(int(q_))
+    for q_, n_ in sql("SELECT ID, RewardNextQuest FROM quest_template WHERE RewardNextQuest > 0"):
+        parents[int(n_)].add(int(q_))
+    for r_ in q_rows:   # a quest's PrevQuestID is its parent too (Gerenzo's Orders 1092 comes after 1090)
+        if int(r_[8]) > 0:
+            parents[int(r_[0])].add(int(r_[8]))
+    def related(a_, b_):
+        # one is a step in front of the other: two quests with the same title in one zone are then a CHAIN (get the ore, deliver the ore), not two versions
+        return b_ in parents.get(a_, ()) or a_ in parents.get(b_, ())
+    obtainable, changed = set(roots), True
+    while changed:
+        changed = False
+        for q_, ps in parents.items():
+            if q_ not in obtainable and any(p_ in obtainable for p_ in ps):
+                obtainable.add(q_)
+                changed = True
+    zone_skill = {int(r[0]): int(r[1]) for r in sql("SELECT ID, RequiredSkillID FROM quest_template_addon WHERE RequiredSkillID > 0")}
+    byzone = defaultdict(list)
+    for r in q_rows:
+        if eq_zone:
+            if int(r[0]) not in eq_zone:   # EveryQuest (the stock quest list) does not know it: not a quest of this game (Cataclysm leftovers, test quests, ...)
+                continue
+        elif (int(r[4]) <= 0 and int(r[0]) not in obtainable) or int(r[0]) in dead_quests():
+            continue
+        qid, ttl, zone = int(r[0]), r[1], int(r[2])
+        if zone not in zones or (int(r[6]) & 4096) or (int(r[10]) & 1) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
+                or re.search(r'\[PLACEHOLDER\]|<[A-Z ]{3,}>|\bTODO\b', r[21] if len(r) > 21 else '', re.I):
+            continue
+        if qid in RIDING_PAMPHLET_RACES:
+            continue   # hide the "Learn to Ride" pamphlet quests (item / mail started, no giver, only for some races)
+        prev, nxt = int(r[8]), int(r[9])
+        rewards = [int(x) for x in r[11:21] if int(x)]
+        byzone[zone].append("{id=%d,t=%s,l=%d,a=%d,rm=%d,cm=%d,f=%d,alt={%s}%s%s,g=%s,pre=%s,fol=%s,obj=%s,r={%s}}" % (
+            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else [])) if a != qid and not related(qid, a)), (",sk=%d" % zone_skill[qid]) if qid in zone_skill else "", where_xy(qid, zone), lua(where(qid, zone)),
+            lua(title.get(prev, "") if prev > 0 else ""), lua(title.get(nxt, "") if nxt > 0 else ""), lua(objectives(r[0], r[21] if len(r) > 21 else "")), ",".join(str(x) for x in rewards)))
+        byzone[zone].append(("lvl", int(r[3]) or int(r[4])))
+    lines = ["-- GENERATED by tools/make-lore-master-data.py from the server's quest_template (+ quest_template_addon), creature / gameobject starters and AreaTable / WorldMapArea.dbc. Do not edit by hand.",
+             "-- LM_Zones = { { id, name, map, lvl = typical level (median of the quests' minimum levels), quests = { {id, t=title, l=level, a=min level, rm=race mask (0 all), cm=class mask (0 all), f=faction (0 both, 1 Alliance, 2 Horde), g=giver (x, y on the zone map), pre, fol, obj, r={reward ids}} } } }",
+             "LM_Zones = {"]
+    zl = []
+    for zone, items in byzone.items():
+        quests = [i for i in items if isinstance(i, str)]
+        lv = sorted(i[1] for i in items if not isinstance(i, str))
+        zl.append((lv[len(lv) // 2] if lv else 0, zones[zone][0], zone, quests))
+    for lvl, name, zone, quests in sorted(zl):
+        lines.append("{id=%d,name=%s%s,map=%d,lvl=%d,quests={\n%s}}," % (zone, lua(short_zone(name)), (",zn=" + lua(name)) if short_zone(name) != name else "", zones[zone][1], lvl, ",\n".join(quests)))
+    lines.append("}")
+    open(OUT_ZONES, "w", encoding="utf8").write("\n".join(lines) + "\n")
+    print("wrote %s: %d zones, %d quests" % (os.path.relpath(OUT_ZONES), len(zl), sum(len(z[3]) for z in zl)))
+
+
+ATLAS_MAP_OVERRIDES = {"TempestKeepTheEye": [550], "TempestKeepArcatraz": [552],
+                       "HCEnt": [540, 542, 543, 544], "CoilfangReservoirEnt": [545, 546, 547, 548], "CoTEnt": [269, 534, 560, 595]}   # Atlas map key -> map id, where the names do not say
+
+
+def atlas_maps(inst_names):
+    """-> {map id: [ {key, label, legend = [lines]} ]} from the Atlas addon: its instance map images and their numbered legends (boss / area numbers on the
+    map). inst_names = {map id: our instance name}. The images are copied into the addon (Maps/<key>.blp)."""
+    base = os.path.join(ATLAS, "Atlas")
+    src = open(os.path.join(base, "AtlasMaps.lua"), encoding="utf8", errors="replace").read()
+    starts = [(m.start(), m.group(1)) for m in re.finditer(r"^\t(\w+) = \{", src, re.M)]
+    area_rows, _ = dbc("AreaTable.dbc")
+    area_map = {r[0]: r[1] for r in area_rows}
+    norm = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
+    string = re.compile(r'"((?:[^"\\]|\\.)*)"')
+    out = defaultdict(list)
+    unmatched = []
+    for i, (pos, key) in enumerate(starts):
+        block = src[pos:starts[i + 1][0] if i + 1 < len(starts) else len(src)]
+        if not os.path.exists(os.path.join(base, "Images", "Maps", key + ".blp")):
+            continue
+        zn = re.search(r"ZoneName = \{(.*?)(?:, (\d+))? \}", block)
+        if not zn:
+            continue
+        pieces = re.findall(r'\["([^"]+)"\]', zn.group(1))
+        label = pieces[-1] if len(pieces) > 1 else (pieces[0] if pieces else key)
+        if len(pieces) > 1 and pieces[0] in pieces[-1]:
+            label = pieces[-1]
+        # the instance(s) this map belongs to: by the map the area is on, else by name (entrance maps and wings name the instance)
+        aid = int(zn.group(2)) if zn.group(2) else 0
+        mids = [area_map.get(aid)] if area_map.get(aid) in inst_names else []
+        if not mids:
+            nl, n0, nk = norm(label), norm(pieces[0]) if pieces else "", norm(re.sub(r"Ent$", "", key))
+            for mid, nm_ in inst_names.items():
+                nn = norm(nm_)
+                if key.endswith("Ent"):   # an entrance map serves every instance behind that door (Hellfire Citadel: three dungeons)
+                    ok = any(t and len(t) >= 6 and nn.startswith(t) for t in (n0, nk))
+                else:
+                    ok = nn in (nl, n0, nk) or (len(nl) >= 6 and nn.endswith(nl))
+                if ok:
+                    mids.append(mid)
+        if key in ATLAS_MAP_OVERRIDES:
+            mids = list(ATLAS_MAP_OVERRIDES[key])
+        if not mids:
+            unmatched.append(key)
+            continue
+        legend = []
+        body = block[block.index("\n", block.index("Acronym")) :] if "Acronym" in block else block
+        for em in re.finditer(r"^\t\t\{ (.*?) \};", body, re.M):
+            expr = re.split(r",\s*(?:NPC|OBJECT|ZONE|ITEM|RARE)\b", em.group(1))[0]
+            text = "".join(string.findall(expr)).replace("\\'", "'")
+            text = re.sub(r"^\s*", "", text) if "INDENT" not in expr[:25] else "   " + text.strip()
+            if text.strip():
+                legend.append(text)
+        for mid in mids:
+            out[mid].append({"key": key, "label": label, "legend": legend})
+    if unmatched:
+        print("Atlas maps with no instance:", ", ".join(unmatched))
+    # entrances first
+    for mid in out:
+        out[mid].sort(key=lambda d: (0 if d["key"].endswith("Ent") else 1))
+    return out
+
+
+def write_chains():
+    """Chains.lua: for every quest of the addon that belongs to a chain, the whole chain in order (earlier quests first) with each step's title and where
+    its giver is, so the journal can show which step you are on. The links come from PrevQuestID / NextQuestID / RewardNextQuest."""
+    area_rows, area_s = dbc("AreaTable.dbc")
+    area_name = {r[0]: area_s(r[11]) for r in area_rows}
+    parents, children = defaultdict(set), defaultdict(set)
+    prevq = {int(q_): abs(int(p_)) for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID <> 0")}
+    def link(a, b):
+        if a and b and a != b:
+            parents[b].add(a)
+            children[a].add(b)
+    # a quest that has a prerequisite follows exactly that quest. "Offered after" links (NextQuestID / RewardNextQuest) only count when the quest they
+    # point at has no prerequisite of its own: otherwise it belongs to another chain (Kirtonos the Herald is not a step after Krastinov's Bag)
+    for b, a in prevq.items():
+        link(a, b)
+    for q_, n_ in sql("SELECT ID, NextQuestID FROM quest_template_addon WHERE NextQuestID > 0"):
+        if prevq.get(int(n_), 0) in (0, int(q_)):
+            link(int(q_), int(n_))
+    for q_, n_ in sql("SELECT ID, RewardNextQuest FROM quest_template WHERE RewardNextQuest > 0"):
+        if prevq.get(int(n_), 0) in (0, int(q_)):
+            link(int(q_), int(n_))
+    masks = {int(r[0]): (int(r[1]), int(r[2])) for r in sql("SELECT q.ID, q.AllowableRaces, IFNULL(a.AllowableClasses, 0) FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID")}
+    title = {int(r[0]): r[1] for r in sql("SELECT ID, LogTitle FROM quest_template")}
+    cname = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM creature_template")}
+    gname = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM gameobject_template")}
+    locate = zone_locator()
+    cpos, gpos = {}, {}   # entry -> where the first spawn is: "Zone (x, y)"
+    def place(m, x, y):
+        zn, xp, yp = locate.xy(m, x, y)
+        return "%s (%.0f, %.0f)" % (zn, xp, yp) if zn else ""
+    for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM creature WHERE map IN (0,1,530,571) ORDER BY guid DESC"):
+        cpos[int(e)] = (int(m), float(x), float(y))
+    for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM gameobject WHERE map IN (0,1,530,571) ORDER BY guid DESC"):
+        gpos[int(e)] = (int(m), float(x), float(y))
+    giver = {}
+    for e, q in sql("SELECT id, quest FROM creature_queststarter"):
+        giver.setdefault(int(q), (cname.get(int(e), ""), place(*cpos[int(e)]) if int(e) in cpos else ""))
+    for e, q in sql("SELECT id, quest FROM gameobject_queststarter"):
+        giver.setdefault(int(q), (gname.get(int(e), ""), place(*gpos[int(e)]) if int(e) in gpos else ""))
+    for it, nm_ in sql("SELECT startquest, name FROM item_template WHERE startquest > 0"):
+        giver.setdefault(int(it), (nm_ + " (item)", ""))
+    # a quest given by a different NPC per faction (Theldurin the Lost: Gerrig Bonegrip in Ironforge / Zaruk in Arathi): the journal shows the one of your faction
+    ft_rows, _ = dbc("FactionTemplate.dbc")
+    ft_enemy = {r[0]: r[5] for r in ft_rows}   # enemyGroup: 2 = Alliance, 4 = Horde
+    cr_faction = {int(r[0]): int(r[1]) for r in sql("SELECT entry, faction FROM creature_template")}
+    def side(e):
+        en = ft_enemy.get(cr_faction.get(e, 0), 0)
+        return 1 if en & 4 and not en & 2 else 2 if en & 2 and not en & 4 else 0   # 1 = Alliance creature, 2 = Horde creature
+    giver_side = defaultdict(dict)
+    for e, q in sql("SELECT id, quest FROM creature_queststarter"):
+        if side(int(e)) and int(e) in cpos:
+            giver_side[int(q)].setdefault(side(int(e)), (cname.get(int(e), ""), place(*cpos[int(e)])))
+    wanted = set()
+    for fn in (OUT, OUT_ZONES):
+        txt = open(fn, encoding="utf8").read()
+        wanted |= {int(x) for x in re.findall(r"[{,]id=(\d+),t=", txt)}
+        for m in re.findall(r"alt=\{([0-9,]+)\}", txt):
+            wanted |= {int(x) for x in m.split(",") if x}
+    def chain_of(x):
+        up, cur, seen = [], x, {x}
+        while parents.get(cur):
+            cand = {prevq[cur]} if cur in prevq else parents[cur]   # a quest with a prerequisite has exactly one way in
+            nxt = min((p for p in cand if p not in seen), default=None)
+            if nxt is None:
+                break
+            up.append(nxt); seen.add(nxt); cur = nxt
+        down, cur = [], x
+        while children.get(cur):
+            nxt = min((c for c in children[cur] if c not in seen), key=lambda c: (prevq.get(c, 0) != cur, c), default=None)
+            if nxt is None:
+                break
+            down.append(nxt); seen.add(nxt); cur = nxt
+        return list(reversed(up)) + [x] + down
+    def variants(y):
+        """the quests that are the same step for the other faction: same quests before and after, race masks that do not overlap (Myzrael's Allies 653 / 688)"""
+        ry = masks.get(y, (0, 0))[0]
+        out = {y}
+        if ry:
+            sib = set()
+            for pz in parents.get(y, ()):
+                sib |= children.get(pz, set())
+            for cz in children.get(y, ()):
+                sib |= parents.get(cz, set())
+            for z in sib:
+                rz = masks.get(z, (0, 0))[0]
+                if z != y and rz and not rz & ry and parents.get(z, set()) == parents.get(y, set()) and children.get(z, set()) == children.get(y, set()):
+                    out.add(z)
+        return tuple(sorted(out))
+    chains, index, members = [], {}, {}
+    for x in sorted(wanted):
+        c = chain_of(x)
+        if len(c) < 2:
+            continue
+        steps = [variants(y) for y in c]
+        key = tuple(steps)
+        if key not in index:
+            index[key] = len(chains) + 1
+            chains.append(steps)
+        members[x] = index[key]
+        for st in steps:
+            for y in st:
+                members.setdefault(y, index[key])
+    used = {y for c in chains for st in c for y in st}
+    lines = ["-- GENERATED by tools/make-lore-master-data.py. Do not edit by hand.",
+             "-- LM_Chains = { { step, ... } } (first quest first; a step is a quest id, or { ids } = the same step for other races / factions), LM_ChainOf[quest id] = index into LM_Chains, LM_ChainInfo[quest id] = { t = title, g = giver, z = where, gh / zh = the Horde giver where the Alliance one is g / z, rm = race mask, cm = class mask }",
+             "LM_Chains = {"]
+    lines += ["{%s}," % ",".join(str(st[0]) if len(st) == 1 else "{%s}" % ",".join(str(y) for y in st) for st in c) for c in chains]
+    lines.append("}\nLM_ChainOf = {")
+    lines += ["[%d]=%d," % (k, v) for k, v in sorted(members.items())]
+    lines.append("}\nLM_ChainInfo = {")
+    for y in sorted(used):
+        g, z = giver.get(y, ("", ""))
+        rm_, cm_ = masks.get(y, (0, 0))
+        gs = giver_side.get(y, {})
+        if 1 in gs and 2 in gs:   # one giver per faction: g / z = the Alliance one, gh / zh = the Horde one
+            (g, z), horde = gs[1], ',gh=%s,zh=%s' % (lua(gs[2][0]), lua(gs[2][1]))
+        else:
+            horde = ""
+        lines.append("[%d]={t=%s,g=%s,z=%s%s%s%s}," % (y, lua(title.get(y, "?")), lua(g), lua(z), horde, ",rm=%d" % rm_ if rm_ else "", ",cm=%d" % cm_ if cm_ else ""))
+    lines.append("}")
+    path = os.path.join(os.path.dirname(OUT), "Chains.lua")
+    open(path, "w", encoding="utf8").write("\n".join(lines) + "\n")
+    print("wrote %s: %d chains, %d quests in them" % (os.path.relpath(path), len(chains), len(used)))
+
+
+def main():
+    global ENTRANCE_ZONES
+    ENTRANCE_ZONES = instance_zones()
+    if 229 in ENTRANCE_POS:
+        ENTRANCE_POS.setdefault(469, ENTRANCE_POS[229])   # Blackwing Lair is entered through Blackrock Spire: no door of its own in the data
+    maps_rows, ms = dbc("Map.dbc")
+    maps = {r[0]: (ms(r[5]), r[2]) for r in maps_rows if r[2] in (1, 2)}   # 1 = dungeon, 2 = raid
+    enc_rows, es = dbc("DungeonEncounter.dbc")
+    # encounters per map, deduplicated by name (the same boss is listed once per difficulty); the client table holds NO creature ids, only the
+    # names and an order index: the creatures are found by name below
+    enc = defaultdict(dict)
+    for r in sorted(enc_rows, key=lambda r: r[0]):
+        mid, name, order = r[1], es(r[5]), r[4]
+        if mid in maps and name not in enc[mid]:
+            enc[mid][name] = order
+    enc = {m: [{"name": n, "order": o, "entries": set()} for n, o in sorted(v.items(), key=lambda kv: (kv[1], kv[0]))] for m, v in enc.items()}
+
+    # creature templates: loot ids, difficulty variants
+    ct = {}
+    for row in sql("SELECT entry, lootid, difficulty_entry_1, difficulty_entry_2, difficulty_entry_3 FROM creature_template"):
+        ct[int(row[0])] = tuple(int(x) for x in row[1:])
+    loot = defaultdict(list)
+    for e, item, ref, chance, group in sql("SELECT Entry, Item, Reference, Chance, GroupId FROM creature_loot_template"):
+        loot[int(e)].append((int(item), int(ref), float(chance), int(group)))
+    refs = defaultdict(list)
+    for e, item, ref, chance, group in sql("SELECT Entry, Item, Reference, Chance, GroupId FROM reference_loot_template"):
+        refs[int(e)].append((int(item), int(ref), float(chance), int(group)))
+
+    def expand(rows, table, depth=0):
+        """-> {item: chance %}: a group with chance 0 rows shares what is left of 100 equally; a reference row is expanded (its items share the row's chance)"""
+        out = {}
+        groups = defaultdict(list)
+        for item, ref, chance, group in rows:
+            groups[group].append((item, ref, chance))
+        for g, members in groups.items():
+            if g == 0:
+                for item, ref, chance in members:
+                    if ref and depth < 4:
+                        sub = expand(table.get(ref, []), table, depth + 1)
+                        for i, c in sub.items():
+                            out[i] = max(out.get(i, 0), c if chance == 0 else c * chance / 100.0)
+                    elif item:
+                        out[item] = max(out.get(item, 0), chance)
+            else:
+                fixed = sum(c for _, _, c in members if c)
+                free = [m for m in members if not m[2]]
+                share = max(0.0, 100.0 - fixed) / len(free) if free else 0
+                for item, ref, chance in members:
+                    c = chance or share
+                    if ref and depth < 4:
+                        sub = expand(refs.get(ref, []), table, depth + 1)
+                        for i, cc in sub.items():
+                            out[i] = max(out.get(i, 0), cc * c / 100.0)
+                    elif item:
+                        out[item] = max(out.get(item, 0), c)
+        return out
+
+    def loot_of(entry):
+        info = ct.get(entry)
+        if not info:
+            return {}
+        lootid = info[0] or entry
+        return expand(loot.get(lootid, []), loot)
+
+    names = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM creature_template")}
+    quality = {int(r[0]): int(r[1]) for r in sql("SELECT entry, Quality FROM item_template")}
+    spawn = {}
+    for cid, mid in sql("SELECT id, map FROM creature WHERE map IN (%s) GROUP BY id, map" % ",".join(str(m) for m in maps)):
+        spawn[(int(cid), int(mid))] = True
+    quests = atlas_quests()
+    atlas = atlas_maps({m: v[0] for m, v in maps.items()})   # the Atlas instance maps, with their numbered legends
+    mapdir = os.path.join(os.path.dirname(OUT), "Maps")
+    os.makedirs(mapdir, exist_ok=True)
+    for key in {d["key"] for v in atlas.values() for d in v}:   # copied into the addon so it does not need Atlas
+        shutil.copyfile(os.path.join(ATLAS, "Atlas", "Images", "Maps", key + ".blp"), os.path.join(mapdir, key + ".blp"))
+    # dailies and repeatable quests are left out, as on the Zones tab (that includes Indurium Ore)
+    repeat = {int(r[0]) for r in sql("SELECT q.ID FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE (q.Flags & 4096) OR (IFNULL(a.SpecialFlags, 0) & 1)")}
+    quests = {m: [d for d in ql if d["id"] not in repeat] for m, ql in quests.items()}   # AtlasQuest decides which quests a dungeon has
+    norm_title = lambda t: re.sub(r"\s*\.\.\.$", "", t.strip()).lower()
+    qinfo = {int(r[0]): (r[1], int(r[2])) for r in sql("SELECT ID, LogTitle, QuestSortID FROM quest_template")}
+    same = defaultdict(list)   # (title, sort) -> quest ids: a quest the game keeps twice (one per start, or per faction version)
+    for qid_, (t_, sort_) in qinfo.items():
+        same[(norm_title(t_), sort_)].append(qid_)
+    locate = zone_locator()
+    cr_pos = {}
+    for e_, m_, x_, y_ in sql("SELECT id, map, position_x, position_y FROM creature WHERE map IN (0,1,530,571) ORDER BY guid"):
+        cr_pos.setdefault(int(e_), (int(m_), float(x_), float(y_)))
+    cr_names = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM creature_template")}
+    start_of = defaultdict(list)
+    for e_, q_ in sql("SELECT id, quest FROM creature_queststarter"):
+        start_of[int(q_)].append(int(e_))
+
+    import difflib
+    loc_re = re.compile(r"\(\s*([^;()]+?)(?:\s+-\s+[^;()]*)?;\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)")
+
+    def pin_text(m, zn, xp, yp):
+        c = locate.cont(m, zn, xp, yp)
+        ld = locate.land(m, zn, xp, yp)
+        return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zn), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+
+    def pin_from_loc(loc):
+        """AtlasQuest says where the giver is ("Pozzik (Thousand Needles - Mirage Raceway; 80.1, 75.9)"): that is more exact than working it out from a spawn"""
+        mt = loc_re.search(loc or "")
+        if not mt:
+            return ""
+        zn = mt.group(1).strip()
+        if zn not in locate.names:
+            close = difflib.get_close_matches(zn, list(locate.names), 1, 0.85)
+            if not close:
+                return ""
+            zn = close[0]
+        return pin_text(locate.names[zn], zn, float(mt.group(2)), float(mt.group(3)))
+
+    def alt_info(qid, loc):
+        t_, sort_ = qinfo.get(qid, ("", 0))
+        alts = [a for a in same.get((norm_title(t_), sort_), []) if a != qid]
+        extra = []
+        for a in alts:
+            for e_ in start_of.get(a, []):
+                nm = cr_names.get(e_, "")
+                if nm and nm not in loc and nm not in extra:
+                    where_ = locate(*cr_pos[e_]) if e_ in cr_pos else ""
+                    extra.append("%s (%s)" % (nm, where_) if where_ else nm)
+        return alts, extra
+    skill_of = {int(r[0]): int(r[1]) for r in sql("SELECT ID, RequiredSkillID FROM quest_template_addon WHERE RequiredSkillID > 0")}   # profession (or riding) a quest asks for
+    class_mask = {int(r[0]): int(r[1]) for r in sql("SELECT ID, AllowableClasses FROM quest_template_addon WHERE AllowableClasses > 0")}
+    loot_tables, loot_bosses, loot_sections = atlasloot_tables()
+    # find each boss's creatures: same name as the boss (or one part of "A & B" / "A and B") among the creatures that spawn on that map; a boss that is
+    # only summoned by a script (no spawn row) falls back to any creature of that name that has loot. Heroic / 25 player copies are NOT picked (they are
+    # reached through difficulty_entry_N of the base creature).
+    variant = {x for info in ct.values() for x in info[1:] if x}
+    all_by_name = defaultdict(list)
+    for e, n in names.items():
+        all_by_name[n.lower()].append(e)
+    on_map = defaultdict(set)
+    for (cid, mid) in spawn:
+        on_map[mid].add(cid)
+    unresolved = []
+    for mid, bosses in enc.items():
+        for b in bosses:
+            if b["name"] in ALIASES:
+                parts = ALIASES[b["name"]]
+            elif "&" in b["name"] or " and " in b["name"]:
+                parts = [b["name"]] + [x.strip() for x in b["name"].replace(" and ", " & ").split("&")]
+            else:
+                parts = [b["name"]]
+            found = set()
+            for part in parts:
+                pl = part.lower()
+                found |= {e for e in on_map[mid] if names.get(e, "").lower() == pl and e not in variant}
+            if not found and b["name"] not in ALIASES:
+                for part in parts:
+                    pl = part.lower()
+                    found |= {e for e in on_map[mid] if pl and (names.get(e, "").lower().startswith(pl.split(" ")[0] + " ") or names.get(e, "").lower() == pl.split(" ")[0]) and e not in variant and ct.get(e, (0,))[0]}
+            if not found:
+                for part in parts:
+                    found |= {e for e in all_by_name.get(part.lower(), []) if e not in variant and ct.get(e, (0,))[0]}
+            b["entries"] = found
+            if not found:
+                unresolved.append((maps[mid][0], b["name"]))
+    if unresolved:
+        print("bosses with no creature found (no loot shown): %d" % len(unresolved), "; ".join("%s: %s" % u for u in unresolved[:25]))
+
+    lines = ["-- GENERATED by tools/make-lore-master-data.py from the server's own creature_loot_template, quest_template, Map.dbc and DungeonEncounter.dbc. Do not edit by hand.",
+             "-- LM_Data = { { map, name, kind (1 dungeon / 2 raid), exp (1 classic, 2 tbc, 3 wotlk), bosses = { { name, entries = {creature ids}, loot = { [variant] = {item, chance x10, ...} } } }, quests = { {id, t=title, l=level, a=min level, f=faction (0 both, 1 alliance, 2 horde), loc, aim, note, pre, fol, r={reward item ids}} } } }\n-- quests: from the AtlasQuest addon (GPL); loot lists filtered with the AtlasLoot addon's boss tables (GPL)",
+             "-- loot variants: dungeon 0 normal / 1 heroic; raid 0 = 10 normal, 1 = 25 normal, 2 = 10 heroic, 3 = 25 heroic",
+             "LM_Data = {"]
+    count_b = count_i = 0
+    matched_none = 0
+    inst_starters = defaultdict(list)   # quest -> [("c" / "g", entry)] of the creatures / objects that give it
+    for e_, q_ in sql("SELECT id, quest FROM creature_queststarter"):
+        inst_starters[int(q_)].append(("c", int(e_)))
+    for e_, q_ in sql("SELECT id, quest FROM gameobject_queststarter"):
+        inst_starters[int(q_)].append(("g", int(e_)))
+    inst_spawn = {}   # filled per instance below: ("c" / "g", entry) -> (x, y) of its first spawn on that instance's map
+    for mid in sorted(enc, key=lambda m: (expansion(m), maps[m][1], maps[m][0])):
+        if not enc[mid]:
+            continue
+        name, kind = maps[mid]
+        inst_spawn.clear()
+        for e_, x_, y_ in sql("SELECT id, position_x, position_y FROM creature WHERE map = %d ORDER BY guid" % mid):
+            inst_spawn.setdefault(("c", int(e_)), (float(x_), float(y_)))
+        for e_, x_, y_ in sql("SELECT id, position_x, position_y FROM gameobject WHERE map = %d ORDER BY guid" % mid):
+            inst_spawn.setdefault(("g", int(e_)), (float(x_), float(y_)))
+        parts = []
+        for b in enc[mid]:
+            variants = {}
+            for ent in sorted(b["entries"]):
+                info = ct.get(ent)
+                if not info:
+                    continue
+                for slot, e in enumerate((ent, info[1], info[2], info[3])):
+                    if e:
+                        items = loot_of(e)
+                        if items and slot not in variants:
+                            variants[slot] = items
+            # keep only what AtlasLoot lists for this boss (that drops the trash and world drops the loot table shares with it)
+            keys = LOOT_KEYS.get(mid, "").split()
+            mparts = [b["name"]] + [x.strip() for x in b["name"].replace(" and ", " & ").split("&")]
+            kind_, tname, sec_, tscore = best_table(mparts, keys, loot_bosses, loot_tables, loot_sections, maps[mid][0]) if keys else (None, None, None, 0.0)
+            if tname and tscore >= 0.8:
+                allowed = {}
+                if kind_ == "section":
+                    allowed.update(loot_sections[tname][sec_])
+                else:
+                    for k, v in loot_tables.items():
+                        if k == tname or (k.startswith(tname) and k[len(tname):] in ("HEROIC", "25Man", "25ManHEROIC", "10Man", "10ManHEROIC", "Heroic", "25Man10Man")):
+                            allowed.update(v)
+                for slot in list(variants):
+                    variants[slot] = {i: c for i, c in variants[slot].items() if i in allowed}
+                    if not variants[slot]:
+                        del variants[slot]
+                if not variants:
+                    # nothing of the database loot matched: show AtlasLoot's own list (normal)
+                    def pct(t):
+                        t = t.replace("%", "").strip()
+                        try: return float(t)
+                        except ValueError: return 0.0
+                    variants[0] = {i: pct(c) for i, c in (loot_sections[tname][sec_] if kind_ == "section" else loot_tables[tname]).items()}
+            else:
+                matched_none += 1
+                # no AtlasLoot list for this boss: the database list is mostly the shared world-drop pool (cloth, greens, ...). Keep the rare and better items only.
+                for slot in list(variants):
+                    variants[slot] = {i: c for i, c in variants[slot].items() if quality.get(i, 0) >= 3}
+                    if not variants[slot]:
+                        del variants[slot]
+            allents = set(b["entries"])
+            for ent in list(allents):
+                info = ct.get(ent)
+                if info:
+                    allents.update(x for x in info[1:] if x)
+            vs = []
+            for slot in sorted(variants):
+                flat = []
+                for item, chance in sorted(variants[slot].items(), key=lambda kv: (-kv[1], kv[0])):
+                    flat += [item, int(round(chance * 10))]
+                    count_i += 1
+                vs.append("[%d]={%s}" % (slot, ",".join(str(x) for x in flat)))
+            parts.append("{name=%s,entries={%s},loot={%s}}" % (lua(b["name"]), ",".join(str(x) for x in sorted(allents)), ",".join(vs)))
+            count_b += 1
+        qs = []
+        for q in sorted(quests.get(mid, []), key=lambda d: (d["attain"], d["level"], d["id"], d["faction"])):
+            alts, extra = alt_info(q["id"], q["loc"])
+            skill_id = next((skill_of[i] for i in [q["id"]] + alts if i in skill_of), 0)
+            skill = ",sk=%d" % skill_id if skill_id else ""
+            pin = pin_from_loc(q["loc"])
+            for qq in [q["id"]] + alts:
+                for e_ in start_of.get(qq, []):
+                    if e_ in cr_pos and not pin:
+                        zn, xp_, yp_ = locate.xy(*cr_pos[e_])
+                        if zn:
+                            pin = pin_text(cr_pos[e_][0], zn, xp_, yp_)
+            if not pin:   # the giver stands INSIDE the instance: a pin on the instance's own map (the client has one for every instance; see lm_instance_map.py)
+                for qq in [q["id"]] + alts:
+                    for kind_, e_ in inst_starters.get(qq, []):
+                        spot = inst_spawn.get((kind_, e_))
+                        if spot and not pin:
+                            fl_ = lm_instance_map.place(mid, spot[0], spot[1])
+                            if fl_:
+                                pin = ",im=%d,il=%d,ix=%.1f,iy=%.1f" % (mid, fl_[0], fl_[1], fl_[2])
+            loc = q["loc"] + (("\n" if q["loc"] else "") + "Also given by: " + "; ".join(extra) if extra else "")
+            qs.append(("{id=%d,t=%s,l=%d,a=%d,cm=%d,f=%d,alt={%s}" + skill + pin + ",loc=%s,aim=%s,note=%s,pre=%s,fol=%s,r={%s}}") % (q["id"], lua(q["title"]), q["level"], q["attain"], class_mask.get(q["id"], 0), q["faction"],
+                      ",".join(str(x) for x in alts), lua(loc), lua(objectives(q["id"], q["aim"]) if q["id"] else q["aim"]), lua(q["note"]), lua(q["pre"]), lua(q["fol"]), ",".join(str(r) for r in q["rewards"])))
+        lo = rec = LEVELS.get(mid, 0)
+        entrance_zone = ENTRANCE_ZONES.get(mid, "")
+        door = ""   # a map marker for the entrance: the same pz / px / py / cx / cy / lx / ly fields a quest has
+        if mid in DOOR_BY_HAND:
+            zn_, xp_, yp_ = DOOR_BY_HAND[mid]
+            door = ",pz=%s,px=%.1f,py=%.1f" % (lua(zn_), xp_, yp_)
+        elif mid in ENTRANCE_POS and entrance_zone:
+            m_, x_, y_ = ENTRANCE_POS[mid]
+            xy_ = locate.xy_in(m_, entrance_zone, x_, y_) or locate.xy_in(m_, entrance_zone, x_, y_, 15)   # a door just off the edge of its zone map (the Ruins of Ahn'Qiraj) sits on the edge
+            if not xy_:
+                zn_, xp_, yp_ = locate.xy(m_, x_, y_)
+                xy_ = (xp_, yp_) if zn_ == entrance_zone else None
+            if xy_:
+                door = pin_text(m_, entrance_zone, xy_[0], xy_[1])
+        mp_ = ",".join("{k=%s,n=%s,l={%s}}" % (lua(d["key"]), lua(d["label"]), ",".join(lua(x) for x in d["legend"])) for d in atlas.get(mid, []))
+        lines.append("{map=%d,name=%s%s,kind=%d,exp=%d,lvl=%d,rec=%d,ord=%d,zone=%s%s,maps={%s},bosses={\n%s},quests={\n%s}}," % (mid, lua(short_name(name)), (",zn=" + lua(name)) if short_name(name) != name else "", kind, expansion(mid), lo, rec, ORDER.index(mid) if mid in ORDER else 999, lua(entrance_zone), door, mp_, ",\n".join(parts), ",\n".join(qs)))
+    lines.append("}")
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    open(OUT, "w", encoding="utf8").write("\n".join(lines) + "\n")
+    write_zones()
+    write_chains()
+    print("wrote %s: %d instances, %d bosses (%d with no AtlasLoot match: their loot is unfiltered), %d loot entries, %d quests" % (os.path.relpath(OUT), sum(1 for m in enc if enc[m]), count_b, matched_none, count_i, sum(len(v) for v in quests.values())))
+
+
+if __name__ == "__main__":
+    main()

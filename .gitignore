@@ -1,1 +1,5 @@
 *.sh
+__pycache__/
+/dbc/
+/client-dbc/
+/sources/

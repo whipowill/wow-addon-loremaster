@@ -67,15 +67,53 @@ local function StateOf(id)
     return inLog[id] or 0
 end
 
--- the game keeps some quests twice (one version per giver / faction): any of the ids counts
-local function QuestState(q)
+-- the game keeps some quests twice (one version per giver / faction): any of the ids counts. A version that is in your log wins over a version that is
+-- done: if you hold the quest right now (the Stonetalon "Report to Kadrak" after doing the Barrens one) it shows as in progress, not as finished.
+local function QuestState0(q)
     if not q.id or q.id == 0 then return 0 end
     local st = StateOf(q.id)
     if st == 4 or not q.alt then return st end
+    local anyDone = false
     for _, a in ipairs(q.alt) do
         local s2 = StateOf(a)
-        if s2 == 4 then return 4 end
-        if s2 > st then st = s2 end
+        if s2 == 4 then anyDone = true
+        elseif s2 > st then st = s2 end
+    end
+    if st > 0 then return st end
+    return anyDone and 4 or 0
+end
+
+-- a step of a chain you never did, but a LATER step is done or in your quest log, counts as done (the later quest can often be picked up on its own: A Threat in
+-- Feralas only sends you to Rok Orhan, who gives The Ogres of Feralas himself)
+local function QuestState(q)
+    local st = QuestState0(q)
+    if st ~= 0 or not q.id or not LM_ChainOf then return st end
+    local idx = LM_ChainOf[q.id]
+    if not idx and q.alt then for _, a in ipairs(q.alt) do idx = idx or LM_ChainOf[a] end end
+    local chain = idx and LM_Chains[idx]
+    if not chain then return st end
+    local mine
+    for i, step in ipairs(chain) do
+        local hit = false
+        if type(step) == "table" then
+            for _, id in ipairs(step) do if id == q.id then hit = true end end
+        else hit = (step == q.id) end
+        if not hit and q.alt then
+            for _, a in ipairs(q.alt) do
+                if type(step) == "table" then for _, id in ipairs(step) do if id == a then hit = true end end
+                elseif step == a then hit = true end
+            end
+        end
+        if hit then mine = i break end
+    end
+    if not mine then return st end
+    for i = mine + 1, #chain do
+        local step = chain[i]
+        if type(step) == "table" then
+            for _, id in ipairs(step) do local s2 = StateOf(id); if s2 == 1 or s2 == 2 or s2 == 4 then return 4 end end
+        else
+            local s2 = StateOf(step); if s2 == 1 or s2 == 2 or s2 == 4 then return 4 end
+        end
     end
     return st
 end
@@ -617,13 +655,20 @@ local function RefreshDetail(q)
     end
     local fac = q.f == 1 and "  -  Alliance" or (q.f == 2 and "  -  Horde" or "")
     table.insert(lines, string.format("Level %d  (requires %d)%s", q.l, q.a, fac))
-    add("Started by", q.loc or q.g)
-    if q.pz then table.insert(lines, string.format("|cffffd100Map|r\n%s (%.0f, %.0f)", q.pz, q.px, q.py))
+    -- who starts it (the name only), and beneath it in grey where: zone and coordinates, printed once
+    local starter = q.loc or q.g
+    if starter and starter ~= "" and starter ~= "None" then
+        starter = starter:gsub("%s*%(%d+, ?%d+%)", "")
+        local where
+        if q.pz then where = string.format("%s (%.0f, %.0f)", q.pz, q.px, q.py)
+        elseif q.im then where = string.format("Inside the instance (%.0f, %.0f)", q.ix, q.iy) end
+        table.insert(lines, "|cffffd100Giver|r\n" .. starter .. (where and ("\n|cff909090" .. where .. "|r") or ""))
+    elseif q.pz then table.insert(lines, string.format("|cffffd100Map|r\n%s (%.0f, %.0f)", q.pz, q.px, q.py))
     elseif q.im then table.insert(lines, string.format("|cffffd100Map|r\nInside the instance (%.0f, %.0f)", q.ix, q.iy)) end
     add("Objective", q.aim or q.obj)
     add("Notes", q.note)
     local chainText = ChainText(q)
-    if chainText then add("Quest chain", chainText)
+    if chainText then add("Chain", chainText)
     else
         add("Prerequisite", q.pre)
         add("Leads to", q.fol)

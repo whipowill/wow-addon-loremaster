@@ -167,8 +167,52 @@ local function ReqLevel(q)
     return a
 end
 
+-- profession specialties: the quests of a choice (Dragonscale / Tribal / Elemental, Armorsmith / Weaponsmith, ...) exclude each other, and so does everything that
+-- follows one of them. Once you took one, the others (and what comes after them) are hidden.
+local QuestRec   -- defined further down
+local xgMembers
+local function SpecialtyTaken(q)
+    if not q.xg then return false end
+    if not xgMembers then
+        xgMembers = {}
+        for _, z in ipairs(LM_Zones or {}) do
+            for _, qq in ipairs(z.quests) do
+                if qq.xg then xgMembers[qq.xg] = xgMembers[qq.xg] or {}; table.insert(xgMembers[qq.xg], qq.id) end
+            end
+        end
+    end
+    for _, id in ipairs(xgMembers[q.xg] or {}) do
+        if id ~= q.id then
+            local st = StateOf(id)
+            if st == 4 or st == 1 or st == 2 then return true end
+        end
+    end
+    return false
+end
+
+local function OtherSpecialty(q)
+    local st = StateOf(q.id)
+    if st == 4 or st == 1 or st == 2 then return false end   -- yours already
+    if SpecialtyTaken(q) then return true end
+    local idx = LM_ChainOf and LM_ChainOf[q.id]
+    local chain = idx and LM_Chains[idx]
+    if chain and q.sk then   -- a follow-up of a specialty you did not take
+        for _, step in ipairs(chain) do
+            local ids = type(step) == "table" and step or { step }
+            local this = false
+            for _, id in ipairs(ids) do if id == q.id then this = true end end
+            if this then break end
+            for _, id in ipairs(ids) do
+                local rec = QuestRec(id)
+                if rec and rec.xg and SpecialtyTaken(rec) and StateOf(id) ~= 4 then return true end
+            end
+        end
+    end
+    return false
+end
+
 local function QuestVisible(q)
-    if not ClassOk(q) or not SkillOk(q) then return false end   -- a class quest of another class, or one for a profession you do not have
+    if not ClassOk(q) or not SkillOk(q) or OtherSpecialty(q) then return false end   -- a class quest of another class, or one for a profession you do not have
     if q.rm then   -- a zone quest: race / class masks (0 = everybody)
         if not myRace then
             local _, r = UnitRace("player"); local _, c = UnitClass("player")
@@ -561,15 +605,31 @@ end
 local CHECK = "|TInterface\\Buttons\\UI-CheckBox-Check:14:14:0:-1|t"
 local ACTIVE = "|TInterface\\GossipFrame\\ActiveQuestIcon:14:14:0:0|t"
 local recById
-local function QuestRec(id)   -- the journal's record of a quest (map position, title) by quest id
+QuestRec = function(id)   -- the journal's record of a quest (map position, title) by quest id
     if not id then return nil end
     if not recById then
         recById = {}
         local function add(list) for _, qq in ipairs(list or {}) do if not recById[qq.id] then recById[qq.id] = qq end end end
         for _, z in ipairs(LM_Zones or {}) do add(z.quests) end
-        for _, inst in ipairs(LM_Data or {}) do add(inst.quests) end
+        for _, inst in ipairs(LM_Data or {}) do add(inst.quests); for _, qq in ipairs(inst.quests or {}) do if not qq._inst then qq._inst = inst.name end end end
     end
     return recById[id]
+end
+
+-- where a chain step is: the dungeon it is in, else the zone of its giver (the chain list's own text when the journal has no record of it)
+local function StepPlace(id)
+    local rec = QuestRec(id)
+    if rec then
+        if rec.gw then return rec.gw end
+        if rec.pz then return rec.pz end
+        if rec._inst then return rec._inst end
+    end
+    local ci = LM_ChainInfo and LM_ChainInfo[id]
+    if ci then
+        if ci.pz then return ci.pz end
+        if ci.z and ci.z ~= "" then return (ci.z:gsub("%s*%b()", "")) end
+    end
+    return nil
 end
 
 local function ChainText(q)
@@ -621,7 +681,11 @@ local function ChainText(q)
     else
         local info, st = LM_ChainInfo[chain[nextStep]], stepState(nextStep)
         local verb = (furthest == 0) and "Start with" or ((st == 1 or st == 2) and "In your quest log" or "Your next step is")
-        table.insert(out, string.format("|cffffffff%d of %d done.|r %s: |cffffffff%s|r", doneCount, #chain, verb, info and info.t or "?"))
+        table.insert(out, string.format("|cffffffff%d of %d done.|r %s:", doneCount, #chain, verb))
+        table.insert(out, "")
+        table.insert(out, "|cffffd100" .. (info and info.t or "?") .. "|r")
+        local place = StepPlace(chain[nextStep])
+        if place then table.insert(out, "|cff909090" .. place .. "|r") end
     end
     table.insert(out, "")
     for i, id in ipairs(chain) do
@@ -653,6 +717,21 @@ local function RefreshDetail(q)
     if q then local _; _, stepId = ChainText(q) end
     local stepRec = QuestRec(stepId)
     sel.mapQuest = (stepRec and (stepRec.pz or stepRec.im)) and stepRec or q
+    -- the next step has no pin in the journal (hidden quest, giver with no spawn): the chain list carries one for it
+    if stepId and not (stepRec and (stepRec.pz or stepRec.im)) then
+        local ci = LM_ChainInfo and LM_ChainInfo[stepId]
+        if ci and ci.pz then
+            sel.mapQuest = { id = stepId, t = ci.t, pz = ci.pz, px = ci.px, py = ci.py, cx = ci.cx, cy = ci.cy, lx = ci.lx, ly = ci.ly, icon = q.icon }
+        end
+    end
+    -- the quest is complete in your log: mark where it is handed in (a question mark), when that is another place than where it starts
+    if q and StateOf(q.id) == 2 then
+        if q.tz then
+            sel.mapQuest = { id = q.id, t = q.t, pz = q.tz, px = q.tx, py = q.ty, cx = q.tcx, cy = q.tcy, lx = q.tlx, ly = q.tly, icon = "Interface\\GossipFrame\\ActiveQuestIcon", handIn = true }
+        elseif q.pz or q.im then
+            sel.mapQuest = q
+        end
+    end
     ShowIf(f.mapBtn, sel.mapQuest and (sel.mapQuest.pz or sel.mapQuest.im))
     if not q then
         f.detailText:SetText("|cff909090Select a quest to read about it.|r")
@@ -686,7 +765,8 @@ local function RefreshDetail(q)
             trail = trail:gsub("^[%.%s]+", "")
             starter = nm .. (trail ~= "" and (" - " .. trail) or "") .. rest
         end
-        starter = starter:gsub("%s*%(%d+, ?%d+%)", "")
+        starter = starter:match("^[^\n]*")   -- the name only: no "Also given by" lines
+        starter = starter:gsub("%s*%b()", function(m) if m:find("%(item%)") then return " (item)" end return "" end)   -- no coordinates, zones or drop remarks: the grey line carries the place
         local where = textWhere
         if q.gw then where = q.gw   -- a giver inside a dungeon: the dungeon's name (the pin is its door)
         elseif q.pz then where = string.format("%s (%.0f, %.0f)", q.pz, q.px, q.py)
@@ -1086,7 +1166,7 @@ local function Build()
     Size(f.mapBtn, 28, 28); f.mapBtn:SetPoint("TOPRIGHT", -8, -6)
     f.mapBtn.icon = f.mapBtn:CreateTexture(nil, "ARTWORK"); f.mapBtn.icon:SetAllPoints(); f.mapBtn.icon:SetTexture("Interface\\Icons\\INV_Misc_Map_01")
     f.mapBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-    f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); if sel.mapQuest and sel.quest and sel.mapQuest ~= sel.quest then GameTooltip:AddLine("This quest is part of a chain you have not reached yet: marks where the next step (" .. sel.mapQuest.t .. ") starts.", 1, 1, 1, true) else GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1) end; GameTooltip:Show() end)
+    f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); if sel.mapQuest and sel.mapQuest.handIn then GameTooltip:AddLine("This quest is complete: marks where you hand it in.", 1, 1, 1, true) elseif sel.mapQuest and sel.quest and sel.mapQuest ~= sel.quest then GameTooltip:AddLine("This quest is part of a chain you have not reached yet: marks where the next step (" .. sel.mapQuest.t .. ") starts.", 1, 1, 1, true) else GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1) end; GameTooltip:Show() end)
     f.mapBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     f.mapBtn:SetScript("OnClick", function() ShowOnMap(sel.mapQuest or sel.quest, f) end)
     f.detailState = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); f.detailState:SetPoint("TOPLEFT", 10, -26)

@@ -169,6 +169,9 @@ def dbc(name):
 # quest sorts (QuestSort.dbc, negative in quest_template) of the professions: those quests are listed under the skill's name, for characters that have it
 TRADE_SORTS = {-24: "Herbalism", -101: "Fishing", -121: "Blacksmithing", -181: "Alchemy", -182: "Leatherworking", -201: "Engineering",
                -264: "Tailoring", -304: "Cooking", -324: "First Aid", -371: "Inscription", -373: "Jewelcrafting"}
+# quest sorts of the classes: those quests are listed under "Class Quests", only for characters of that class (the class mask is the game's class bit)
+CLASS_SORTS = {-61: ("Warlock", 256), -81: ("Warrior", 1), -82: ("Shaman", 64), -141: ("Paladin", 2), -161: ("Mage", 128), -162: ("Rogue", 8),
+               -261: ("Hunter", 4), -262: ("Priest", 16), -263: ("Druid", 1024), -372: ("Death Knight", 32)}
 # seasonal / event quests: listed under "Seasons", one entry per event, for every character. Quest sorts that hold holiday quests (QuestSort.dbc), and the
 # event a quest belongs to comes from game_event_seasonal_questrelation / game_event_creature_quest / game_event_gameobject_quest
 SEASON_SORTS = {-22: "", -41: "Day of the Dead", -284: "Children's Week", -364: "Darkmoon Faire", -366: "Lunar Festival", -369: "Midsummer Fire Festival",
@@ -685,7 +688,7 @@ def write_zones():
     season_of = season_quests()
     q_rows = sql("SELECT q.ID, q.LogTitle, q.QuestSortID, q.MinLevel, q.QuestLevel, q.AllowableRaces, q.Flags, IFNULL(a.AllowableClasses,0), IFNULL(a.PrevQuestID,0), IFNULL(a.NextQuestID,0), IFNULL(a.SpecialFlags,0), "
                  "q.RewardItem1, q.RewardItem2, q.RewardItem3, q.RewardItem4, q.RewardChoiceItemID1, q.RewardChoiceItemID2, q.RewardChoiceItemID3, q.RewardChoiceItemID4, q.RewardChoiceItemID5, q.RewardChoiceItemID6, "
-                 "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0 OR q.QuestSortID IN (%s)" % ",".join(str(k) for k in list(TRADE_SORTS) + list(SEASON_SORTS))
+                 "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0 OR q.QuestSortID IN (%s)" % ",".join(str(k) for k in list(TRADE_SORTS) + list(SEASON_SORTS) + list(CLASS_SORTS))
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(season_of)) if season_of else "")
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(everyquest())) if everyquest() else ""))
     # a quest filed under a sub-area (Shadowglen, Northshire Valley, Sunstrider Isle, Coldarra, ...) belongs to the zone that holds it. Sub-areas named
@@ -704,7 +707,7 @@ def write_zones():
     eq_zone = everyquest()
     for r in q_rows:
         r[2] = str(zone_of(int(r[2])))
-        if int(r[2]) not in zones and int(r[2]) not in TRADE_SORTS and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
+        if int(r[2]) not in zones and int(r[2]) not in TRADE_SORTS and int(r[2]) not in CLASS_SORTS and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
             r[2] = str(eq_zone[int(r[0])])   # filed under a class / profession / odd sort in the database, but EveryQuest knows its zone
         if int(r[0]) in season_of:
             r[2] = str(season_of[int(r[0])])   # a holiday / event quest: listed under Seasons
@@ -1063,7 +1066,7 @@ def write_zones():
         qid, ttl, zone = int(r[0]), r[1], int(r[2])
         if QUEST_BY_HAND.get(qid, {}).get("zone"):   # filed under a dungeon (not a zone of the journal): list it under the zone of the dungeon's door
             zone = next((z_ for z_, v_ in zones.items() if v_[0] == QUEST_BY_HAND[qid]["zone"]), zone)
-        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and zone not in SEASON_ZONES) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
+        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES and zone not in CLASS_SORTS) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and zone not in SEASON_ZONES) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
                 or re.search(r'\[PLACEHOLDER\]|<[A-Z ]{3,}>|\bTODO\b', r[21] if len(r) > 21 else '', re.I):
             continue
         if qid in RIDING_PAMPHLET_RACES:
@@ -1134,11 +1137,12 @@ def write_zones():
     for zone, items in byzone.items():
         quests = [i for i in items if isinstance(i, str)]
         lv = sorted(i[1] for i in items if not isinstance(i, str))
-        zl.append((0 if zone < 0 else (lv[len(lv) // 2] if lv else 0), SEASON_ZONES[zone] if zone in SEASON_ZONES else (TRADE_SORTS[zone] if zone < 0 else zones[zone][0]), zone, quests))
+        zl.append((0 if zone < 0 else (lv[len(lv) // 2] if lv else 0), SEASON_ZONES[zone] if zone in SEASON_ZONES else (CLASS_SORTS[zone][0] if zone in CLASS_SORTS else TRADE_SORTS[zone] if zone < 0 else zones[zone][0]), zone, quests))
     for lvl, name, zone, quests in sorted(zl):
         if zone < 0:   # a profession: its quests are listed under the name of the skill, only for characters that have it; a season: always listed
             sd_ = SEASON_DATES.get(name) if zone in SEASON_ZONES else None
-            lines.append("{id=%d,name=%s,%s=1%s,map=-1,lvl=0,quests={\n%s}}," % (zone, lua(name), "season" if zone in SEASON_ZONES else "trade", (",so=%d,dt=%s" % (sd_[0], lua(sd_[1]))) if sd_ else "", ",\n".join(quests)))
+            kind_ = ("class=%d" % CLASS_SORTS[zone][1]) if zone in CLASS_SORTS else ("season=1" if zone in SEASON_ZONES else "trade=1")
+            lines.append("{id=%d,name=%s,%s%s,map=-1,lvl=0,quests={\n%s}}," % (zone, lua(name), kind_, (",so=%d,dt=%s" % (sd_[0], lua(sd_[1]))) if sd_ else "", ",\n".join(quests)))
             continue
         lines.append("{id=%d,name=%s%s,map=%d,lvl=%d,quests={\n%s}}," % (zone, lua(short_zone(name)), (",zn=" + lua(name)) if short_zone(name) != name else "", zones[zone][1], lvl, ",\n".join(quests)))
     lines.append("}")

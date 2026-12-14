@@ -421,7 +421,7 @@ end
 
 -- the left list: dungeons / raids or zones, grouped by expansion (a divider line names each group), by level inside a group.
 -- A zone that is mostly the other faction's (you can do 3 quests or fewer there, 8 or more are not for you) is left out unless you have progress there.
-local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King", [4] = "Professions", [5] = "Seasons" }
+local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King", [4] = "Seasons", [5] = "Professions", [6] = "Class" }
 local ZONE_EXP = { [0] = 1, [1] = 1, [530] = 2, [571] = 3 }   -- by the map a zone is on
 
 local function BuildInstList()
@@ -449,11 +449,16 @@ local function BuildInstList()
             local foreign = #z.quests - total
             if z.trade then   -- a profession: listed only when your character has the skill
                 if total > 0 and mySkills[z.name] then
-                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 4, kind = 1, ord = 0, e = z })
+                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 5, kind = 1, ord = 0, e = z })
+                end
+            elseif z.class then   -- the quests of a class: listed only for characters of that class
+                if not myClass then local _, c = UnitClass("player"); local _, r = UnitRace("player"); myRace, myClass = RACE_BIT[r] or 0, CLASS_BIT[c] or 0 end
+                if total > 0 and bit.band(z.class, myClass) ~= 0 then
+                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 6, kind = 1, ord = 0, e = z })
                 end
             elseif z.season then   -- a holiday / event: always listed
                 if total > 0 then
-                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 5, kind = 1, ord = z.so or 99, e = z })
+                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 4, kind = 1, ord = z.so or 99, e = z })
                 end
             elseif total > 0 and not instanceNames[z.name] and not (total <= 3 and foreign >= 8 and done == 0 and not hasLog) then
                 table.insert(items, { idx = i, name = z.name, zn = z.zn, lvl = z.lvl, exp = ZONE_EXP[z.map] or 1, kind = 1, ord = 0, e = z })
@@ -707,7 +712,7 @@ local function ChainText(q)
         local pos = 0
         for i, id in ipairs(chain) do if isThis(id) then pos = i end end
         local st = stepState(nextStep)
-        if nextStep < pos and st ~= 1 and st ~= 2 then target = chain[nextStep] end
+        if nextStep < pos then target = chain[nextStep] end   -- also when that step is in your log: then the map shows where you hand it in
     end
     return table.concat(out, "\n"), target
 end
@@ -724,13 +729,26 @@ local function RefreshDetail(q)
             sel.mapQuest = { id = stepId, t = ci.t, pz = ci.pz, px = ci.px, py = ci.py, cx = ci.cx, cy = ci.cy, lx = ci.lx, ly = ci.ly, icon = q.icon }
         end
     end
-    -- the quest is complete in your log: mark where it is handed in (a question mark), when that is another place than where it starts
-    if q and StateOf(q.id) == 2 then
-        if q.tz then
-            sel.mapQuest = { id = q.id, t = q.t, pz = q.tz, px = q.tx, py = q.ty, cx = q.tcx, cy = q.tcy, lx = q.tlx, ly = q.tly, icon = "Interface\\GossipFrame\\ActiveQuestIcon", handIn = true }
-        elseif q.pz or q.im then
-            sel.mapQuest = q
+    -- the step you are on (or the quest itself) is already in your log: the marker is where THAT quest is handed in, with a question mark.
+    -- When it is handed in where it is picked up, the same spot is marked, but as a hand-in.
+    local function HandIn(rec)
+        if not rec then return nil end
+        local r = { id = rec.id, t = rec.t, icon = "Interface\\GossipFrame\\ActiveQuestIcon", handIn = true }
+        if rec.tz then
+            r.pz, r.px, r.py, r.cx, r.cy, r.lx, r.ly = rec.tz, rec.tx, rec.ty, rec.tcx, rec.tcy, rec.tlx, rec.tly
+        elseif rec.pz or rec.im then
+            r.pz, r.px, r.py, r.cx, r.cy, r.lx, r.ly = rec.pz, rec.px, rec.py, rec.cx, rec.cy, rec.lx, rec.ly
+            r.im, r.il, r.ix, r.iy = rec.im, rec.il, rec.ix, rec.iy
+        else
+            return nil
         end
+        return r
+    end
+    if stepId and stepRec and (StateOf(stepId) == 1 or StateOf(stepId) == 2) then
+        sel.mapQuest = HandIn(stepRec) or sel.mapQuest
+    end
+    if q and (StateOf(q.id) == 1 or StateOf(q.id) == 2) then
+        sel.mapQuest = HandIn(q) or sel.mapQuest
     end
     ShowIf(f.mapBtn, sel.mapQuest and (sel.mapQuest.pz or sel.mapQuest.im))
     if not q then
@@ -872,7 +890,8 @@ Refresh = function()
     f.title:SetText(e.name)
     local done, total = Progress(e)
     if zones then
-        f.sub:SetText(e.trade and string.format("Profession quests   |cff909090%d quests left of %d for you|r", total - done, total)
+        f.sub:SetText(e.class and string.format("Class quests   |cff909090%d quests left of %d for you|r", total - done, total)
+            or e.trade and string.format("Profession quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or e.season and string.format("%s   |cff909090%d quests left of %d for you|r", e.dt or "Seasonal Event", total - done, total)
             or string.format("Around level %d   |cff909090%d quests left of %d for you|r", e.lvl, total - done, total))
     else
@@ -1166,7 +1185,7 @@ local function Build()
     Size(f.mapBtn, 28, 28); f.mapBtn:SetPoint("TOPRIGHT", -8, -6)
     f.mapBtn.icon = f.mapBtn:CreateTexture(nil, "ARTWORK"); f.mapBtn.icon:SetAllPoints(); f.mapBtn.icon:SetTexture("Interface\\Icons\\INV_Misc_Map_01")
     f.mapBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-    f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); if sel.mapQuest and sel.mapQuest.handIn then GameTooltip:AddLine("This quest is complete: marks where you hand it in.", 1, 1, 1, true) elseif sel.mapQuest and sel.quest and sel.mapQuest ~= sel.quest then GameTooltip:AddLine("This quest is part of a chain you have not reached yet: marks where the next step (" .. sel.mapQuest.t .. ") starts.", 1, 1, 1, true) else GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1) end; GameTooltip:Show() end)
+    f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); if sel.mapQuest and sel.mapQuest.handIn then GameTooltip:AddLine("You have this quest: marks where you hand it in.", 1, 1, 1, true) elseif sel.mapQuest and sel.quest and sel.mapQuest ~= sel.quest then GameTooltip:AddLine("This quest is part of a chain you have not reached yet: marks where the next step (" .. sel.mapQuest.t .. ") starts.", 1, 1, 1, true) else GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1) end; GameTooltip:Show() end)
     f.mapBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     f.mapBtn:SetScript("OnClick", function() ShowOnMap(sel.mapQuest or sel.quest, f) end)
     f.detailState = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); f.detailState:SetPoint("TOPLEFT", 10, -26)

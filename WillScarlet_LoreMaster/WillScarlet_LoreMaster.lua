@@ -530,7 +530,7 @@ local function RefreshInstances()
             if zones then
                 -- percent of the zone's quests (for you) that are done; red at 0, yellow around half, green at 100
                 local p = total > 0 and done / total or 0
-                row.prog:SetText(total > 0 and string.format("%d%%", math.floor(p * 100)) or "-")   -- "-": nothing in your level range
+                row.prog:SetText(total > 0 and string.format("%d%%", math.floor(p * 100)) or "0%")   -- nothing in your level range counts as 0%
                 if total == 0 then row.prog:SetTextColor(0.5, 0.5, 0.5)
                 elseif p < 0.5 then row.prog:SetTextColor(1, 0.25 + 0.57 * (p / 0.5), 0.25 - 0.25 * (p / 0.5))
                 else row.prog:SetTextColor(1 - 0.75 * ((p - 0.5) / 0.5), 0.82 + 0.18 * ((p - 0.5) / 0.5), 0.25 * ((p - 0.5) / 0.5)) end

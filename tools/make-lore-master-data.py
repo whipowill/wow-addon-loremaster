@@ -67,7 +67,7 @@ ORDER = [
     574, 576, 601, 619, 600, 608, 604, 599, 602, 575, 578, 595, 650, 632, 658, 668,
     533, 615, 616, 624, 603, 649, 249, 631, 724,
 ]
-WRATH_RAIDS_OF_OLD = {533}   # Naxxramas: listed with the Wrath content it is now
+WRATH_RAIDS_OF_OLD = {533, 249}   # Naxxramas and Onyxia: the level 80 versions are listed with the Wrath content
 
 
 def expansion(map_id):
@@ -166,6 +166,79 @@ def dbc(name):
 
 
 # "Learn to Ride in ...": no giver, started by an item (Riding Training Pamphlet) that comes in the mail. Not listed
+# quest sorts (QuestSort.dbc, negative in quest_template) of the professions: those quests are listed under the skill's name, for characters that have it
+TRADE_SORTS = {-24: "Herbalism", -101: "Fishing", -121: "Blacksmithing", -181: "Alchemy", -182: "Leatherworking", -201: "Engineering",
+               -264: "Tailoring", -304: "Cooking", -324: "First Aid", -371: "Inscription", -373: "Jewelcrafting"}
+# seasonal / event quests: listed under "Seasons", one entry per event, for every character. Quest sorts that hold holiday quests (QuestSort.dbc), and the
+# event a quest belongs to comes from game_event_seasonal_questrelation / game_event_creature_quest / game_event_gameobject_quest
+SEASON_SORTS = {-22: "", -41: "Day of the Dead", -284: "Children's Week", -364: "Darkmoon Faire", -366: "Lunar Festival", -369: "Midsummer Fire Festival",
+                -370: "Brewfest", -374: "Noblegarden", -375: "Pilgrim's Bounty", -376: "Love is in the Air"}
+# when each holiday runs (Holidays.dbc: start + duration in hours; the moving ones follow the real calendar) and the order they are listed in: the calendar year, Darkmoon Faire first
+SEASON_DATES = {
+    "Darkmoon Faire": (1, "First week of every month"),
+    "Lunar Festival": (2, "Late Jan - mid Feb (Lunar New Year, 3 weeks)"),
+    "Love is in the Air": (3, "Feb 6 - Feb 20"),
+    "Noblegarden": (4, "A week after Easter (Mar / Apr)"),
+    "Children's Week": (5, "May 1 - May 8 (about)"),
+    "Midsummer Fire": (6, "Jun 21 - Jul 5"),
+    "Brewfest": (7, "Sep 20 - Oct 6"),
+    "Harvest Festival": (8, "A week in late September"),
+    "Hallow's End": (9, "Oct 18 - Nov 1"),
+    "Day of the Dead": (10, "Nov 1 - Nov 2"),
+    "Pilgrim's Bounty": (11, "The week of US Thanksgiving (about Nov 22 - 28)"),
+    "Winter Veil": (12, "Dec 15 - Jan 2"),
+}
+SKIP_QUESTS = set()   # quests Lore Master does not list at all (the Sun's Reach progression event)
+SEASON_ZONES = {}   # filled by season_quests(): synthetic zone id (-1000 and below) -> event name
+
+
+def season_name(desc):
+    d = re.sub(r"^(Sun's Reach Reclamation).*", r"\1", desc)
+    d = re.sub(r"^(Scourge Invasion).*", r"\1", d)
+    d = re.sub(r"^(Ahn'Qiraj War Effort).*", r"\1", d)
+    d = re.sub(r":.*$", "", d)
+    return {"New Year's Eve": "Winter Veil"}.get(d, d)
+
+
+def season_quests():
+    """-> {quest id: synthetic zone id}; also fills SEASON_ZONES"""
+    desc = {int(r[0]): r[1] for r in sql("SELECT eventEntry, description FROM game_event")}
+    byq = {}
+    for r in sql("SELECT ID, QuestSortID FROM quest_template WHERE QuestSortID IN (%s)" % ",".join(str(k) for k in SEASON_SORTS)):
+        byq[int(r[0])] = SEASON_SORTS[int(r[1])] or "Other seasonal"
+    for tbl, col in (("game_event_seasonal_questrelation", "questId"), ("game_event_creature_quest", "quest"), ("game_event_gameobject_quest", "quest")):
+        for e_, q_ in sql("SELECT eventEntry, %s FROM %s" % (col, tbl)):
+            if int(e_) in desc:
+                if desc[int(e_)].startswith("Sun's Reach"):
+                    SKIP_QUESTS.add(int(q_))
+                    byq.pop(int(q_), None)
+                    continue
+                byq[int(q_)] = season_name(desc[int(e_)])
+    rename = {"Sun's Reach Reclamation": "Sun's Reach", "Midsummer Fire Festival": "Midsummer Fire"}   # shorter names for the list
+    byq = {q: rename.get(n, n) for q, n in byq.items()}
+    names = sorted(set(byq.values()))
+    SEASON_ZONES.clear()
+    SEASON_ZONES.update({-1000 - i: n for i, n in enumerate(names)})
+    ids = {n: z for z, n in SEASON_ZONES.items()}
+    return {q: ids[n] for q, n in byq.items()}
+
+
+# the level 60 versions of Naxxramas (40 players, mod-vanilla-naxxramas: creature entries 3510xx) and Onyxia's Lair (the 60 loot table 54003) get their own
+# entries next to the 80 ones. Loot comes straight from the server's loot tables (AtlasLoot has no list for the 60 versions). (boss name, [creature entries], gameobject loot entry or 0)
+CLASSIC_RAIDS = {
+    533: ("Naxxramas", 2, [("Anub'Rekhan", [351009], 0), ("Grand Widow Faerlina", [351007], 0), ("Maexxna", [351006], 0), ("Noth the Plaguebringer", [351008], 0),
+        ("Heigan the Unclean", [351005], 0), ("Loatheb", [351020], 0), ("Instructor Razuvious", [351036], 0), ("Gothik the Harvester", [351035], 0),
+        ("The Four Horsemen", [351037, 351038, 351039, 351040], 361000), ("Patchwerk", [351028], 0), ("Grobbulus", [351003], 0), ("Gluth", [351004], 0),
+        ("Thaddius", [351000, 351001, 351002], 0), ("Sapphiron", [351018], 0), ("Kel'Thuzad", [351019], 0)]),
+    249: ("Onyxia's Lair", -1, [("Onyxia", [10184], 0)]),
+}
+# quests the server data can not describe on its own (no giver, a reward of a removed event): giver text, objective and a note, by hand; "un": True marks the quest "Unobtainable" in the addon
+QUEST_BY_HAND = {
+    8575: {"pos": (1, 2622.22, -5977.93), "g": "Azuregos (drops the Magical Ledger), Azshara"},   # starts from an item: pin the world boss that drops it
+    8743: {"un": True, "pos": (1, -8069.05, 1641.72), "g": "The Scarab Gong, Silithus (no NPC gives it in the server data)",
+           "obj": "Ring the Scarab Gong in Silithus with The Scepter of the Shifting Sands",
+           "note": "In the original game this was only obtainable during the opening of the Gates of Ahn'Qiraj (the war effort and the Anachronos battle at the gates), a one time event that ended in patch 3.2.0. It is not obtainable in the normal game."},
+}
 RIDING_PAMPHLET_RACES = {14079: 1, 14083: 4, 14084: 64, 14085: 8, 14082: 1024, 14086: 2, 14087: 32, 14088: 128, 14089: 16, 14081: 512}   # human, dwarf, gnome, night elf, draenei, orc, tauren, troll, undead, blood elf
 
 
@@ -601,9 +674,11 @@ def write_zones():
         fl = struct.unpack("<4f", struct.pack("<4I", r[4], r[5], r[6], r[7]))
         if r[2] in zones and r[1] == zones[r[2]][1] and fl[0] != fl[1] and fl[2] != fl[3]:
             bounds[r[2]] = fl   # left, right, top, bottom
+    season_of = season_quests()
     q_rows = sql("SELECT q.ID, q.LogTitle, q.QuestSortID, q.MinLevel, q.QuestLevel, q.AllowableRaces, q.Flags, IFNULL(a.AllowableClasses,0), IFNULL(a.PrevQuestID,0), IFNULL(a.NextQuestID,0), IFNULL(a.SpecialFlags,0), "
                  "q.RewardItem1, q.RewardItem2, q.RewardItem3, q.RewardItem4, q.RewardChoiceItemID1, q.RewardChoiceItemID2, q.RewardChoiceItemID3, q.RewardChoiceItemID4, q.RewardChoiceItemID5, q.RewardChoiceItemID6, "
-                 "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0"
+                 "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0 OR q.QuestSortID IN (%s)" % ",".join(str(k) for k in list(TRADE_SORTS) + list(SEASON_SORTS))
+                 + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(season_of)) if season_of else "")
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(everyquest())) if everyquest() else ""))
     # a quest filed under a sub-area (Shadowglen, Northshire Valley, Sunstrider Isle, Coldarra, ...) belongs to the zone that holds it. Sub-areas named
     # after an instance are left alone: those quests live under Dungeons
@@ -621,8 +696,10 @@ def write_zones():
     eq_zone = everyquest()
     for r in q_rows:
         r[2] = str(zone_of(int(r[2])))
-        if int(r[2]) not in zones and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
+        if int(r[2]) not in zones and int(r[2]) not in TRADE_SORTS and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
             r[2] = str(eq_zone[int(r[0])])   # filed under a class / profession / odd sort in the database, but EveryQuest knows its zone
+        if int(r[0]) in season_of:
+            r[2] = str(season_of[int(r[0])])   # a holiday / event quest: listed under Seasons
     title = {}
     for r in sql("SELECT ID, LogTitle FROM quest_template"):
         title[int(r[0])] = r[1]
@@ -666,10 +743,44 @@ def write_zones():
     for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM gameobject WHERE map IN (0,1,530,571)"):
         spawns[("g", int(e))].append((int(m), float(x), float(y)))
 
+    inst_spawns = defaultdict(list)   # the same for quest givers that stand inside an instance (the Lunar Festival elders)
+    for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM creature WHERE map NOT IN (0,1,530,571) AND id IN (SELECT id FROM creature_queststarter)"):
+        inst_spawns[("c", int(e))].append((int(m), float(x), float(y)))
+    for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM gameobject WHERE map NOT IN (0,1,530,571) AND id IN (SELECT id FROM gameobject_queststarter)"):
+        inst_spawns[("g", int(e))].append((int(m), float(x), float(y)))
+
     item_start = {int(r[0]): r[1] for r in sql("SELECT startquest, name FROM item_template WHERE startquest > 0")}   # quests an item starts (the "Welcome!" gift vouchers, ...)
+
+    # where the item that starts a quest comes from (a creature's or a chest's own loot): the pin for a quest nobody gives goes there, not to wherever it is handed in
+    item_src = defaultdict(list)    # quest id -> [(kind, entry)], best drop chance first; only the sources that drop it about as often as the best one (a 0.01 % rare drop is not "where it drops")
+    _raw = defaultdict(list)
+    for qq_, e_, ch_ in sql("SELECT i.startquest, ct.entry, MAX(l.Chance) FROM item_template i JOIN creature_loot_template l ON l.Item = i.entry JOIN creature_template ct ON ct.lootid = l.Entry WHERE i.startquest > 0 AND l.Reference = 0 AND ct.lootid > 0 GROUP BY i.startquest, ct.entry"):
+        _raw[int(qq_)].append((float(ch_), "c", int(e_)))
+    for qq_, e_, ch_ in sql("SELECT i.startquest, g.entry, MAX(l.Chance) FROM item_template i JOIN gameobject_loot_template l ON l.Item = i.entry JOIN gameobject_template g ON g.Data1 = l.Entry AND g.type = 3 WHERE i.startquest > 0 AND l.Reference = 0 GROUP BY i.startquest, g.entry"):
+        _raw[int(qq_)].append((float(ch_), "g", int(e_)))
+    # the same item inside a shared (reference) loot table, and sold by a vendor (a sure source: counts as 100 %)
+    for qq_, e_, ch_ in sql("SELECT i.startquest, ct.entry, MAX(l.Chance) FROM item_template i JOIN reference_loot_template r ON r.Item = i.entry JOIN creature_loot_template l ON l.Reference = r.Entry JOIN creature_template ct ON ct.lootid = l.Entry WHERE i.startquest > 0 AND ct.lootid > 0 GROUP BY i.startquest, ct.entry"):
+        if not any(k_ == "c" and x_ == int(e_) for _c, k_, x_ in _raw.get(int(qq_), [])):
+            _raw[int(qq_)].append((float(ch_) or 1.0, "c", int(e_)))
+    for qq_, e_ in sql("SELECT DISTINCT i.startquest, v.entry FROM item_template i JOIN npc_vendor v ON v.item = i.entry WHERE i.startquest > 0"):
+        _raw[int(qq_)].append((100.0, "c", int(e_)))
+    item_reward_of = {}   # quest id -> title of a quest whose reward is the item that starts it
+    for qq_, ttl_ in sql("SELECT i.startquest, q.LogTitle FROM item_template i JOIN quest_template q ON i.entry IN (q.RewardItem1, q.RewardItem2, q.RewardItem3, q.RewardItem4, q.RewardChoiceItemID1, q.RewardChoiceItemID2, q.RewardChoiceItemID3, q.RewardChoiceItemID4, q.RewardChoiceItemID5, q.RewardChoiceItemID6) WHERE i.startquest > 0 AND q.ID <> i.startquest"):
+        item_reward_of.setdefault(int(qq_), ttl_)
+    for qq_, lst_ in _raw.items():
+        lst_.sort(key=lambda t_: -t_[0])
+        top_ = lst_[0][0]
+        item_src[qq_] = [(k_, e_) for ch_, k_, e_ in lst_ if ch_ >= top_ / 2]
+    for kind_, tbl_ in (("c", "creature"), ("g", "gameobject")):
+        ids_ = sorted({e_ for src_ in item_src.values() for k_, e_ in src_ if k_ == kind_})
+        for i0 in range(0, len(ids_), 500):
+            for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM %s WHERE map NOT IN (0,1,530,571) AND id IN (%s)" % (tbl_, ",".join(map(str, ids_[i0:i0 + 500])))):
+                inst_spawns[(kind_, int(e))].append((int(m), float(x), float(y)))
 
     def ender_spot(qid, zone):
         """the NPC that takes the quest in, inside this zone: (entry, x, y in zone percent) - the best place to show for a quest NO NPC gives"""
+        if zone not in bounds:
+            return None
         L, R, T, B = bounds[zone]
         for e in ends.get(qid, []):
             for m, x, y in spawns.get(("c", e), []):
@@ -680,11 +791,61 @@ def write_zones():
                     return e, xp, yp
         return None
 
+    inst_map_name = {r[0]: map_s(r[5]) for r in map_rows if r[2] in (1, 2)}   # dungeon / raid map id -> name: a giver who stands inside one (the Lunar Festival elders)
+
+    def inside_instance(qid):
+        """-> (map id, x, y) of the first giver of this quest who stands inside an instance, or None"""
+        for kind, e in starters.get(qid, []) + (item_src.get(qid, []) if qid in item_start else []):
+            for m, x, y in inst_spawns.get((kind, e), []):
+                if m in inst_map_name:
+                    return m, x, y
+        return None
+    # quests that have no giver row in the database: EveryQuest_QuestGivers (a map-pin addon, LM_EQ_DIR) knows the stock giver of many of them
+    qg = {}
+    qg_file = os.path.join(EQ, "EveryQuest_QuestGivers", "data.lua")
+    if os.path.exists(qg_file):
+        norm_ = lambda n_: re.sub(r"[^a-z]", "", n_.lower()).replace("the", "", 1) if n_.lower().startswith("the") else re.sub(r"[^a-z]", "", n_.lower())
+        by_norm = {norm_(v_[0]): z_ for z_, v_ in zones.items()}
+        alias_ = {"ogrimmar": "orgrimmar", "hilsbrad": "hillsbradfoothills", "aszhara": "azshara", "sunwell": "isleofquel'danas", "barrens": "barrens"}
+        def zone_by_key(k_):
+            k_ = alias_.get(k_.lower(), k_.lower())
+            k_ = re.sub(r"[^a-z]", "", k_)
+            if k_ in by_norm:
+                return by_norm[k_]
+            for n_, z_ in by_norm.items():
+                if n_.startswith(k_) and len(k_) >= 5:
+                    return z_
+            return None
+        zone_k = None
+        for line_ in open(qg_file, encoding="utf8", newline="").read().replace("\r", "").split("\n"):
+            m_ = re.match(r'\t\["([^"]+)"\] = \{', line_)
+            if m_:
+                zone_k = m_.group(1)
+                continue
+            m_ = re.match(r'\t\t\["(\d{8})"\] = "(.*)",?$', line_)
+            if m_ and zone_k:
+                zid_ = zone_by_key(zone_k)
+                p_ = m_.group(2).split("\x1f")
+                if zid_ and len(p_) >= 3:
+                    for qq_ in re.findall(r"(\d+)%\d", "".join(p_[2:])):
+                        qg.setdefault(int(qq_), (p_[1], zid_, int(m_.group(1)[:4]) / 100.0, int(m_.group(1)[4:]) / 100.0))
+
     def where(qid, zone):
-        if zone not in bounds:
+        if zone not in bounds and zone > 0:
             return ""
-        L, R, T, B = bounds[zone]
-        for kind, e in starters.get(qid, []):
+        if zone not in bounds:   # a profession quest: no zone of its own, so say where the giver really stands
+            for kind, e in starters.get(qid, []):
+                for m, x, y in spawns.get((kind, e), []):
+                    for z2, (L2, R2, T2, B2) in bounds.items():
+                        if zones[z2][1] != m:
+                            continue
+                        xp, yp = (L2 - y) / (L2 - R2) * 100, (T2 - x) / (T2 - B2) * 100
+                        if 0 <= xp <= 100 and 0 <= yp <= 100:
+                            return "%s (%.0f, %.0f)" % ((cr_name if kind == "c" else go_name).get(e, "?"), xp, yp)
+            L, R, T, B = 0, 0, 0, 0
+        else:
+            L, R, T, B = bounds[zone]
+        for kind, e in starters.get(qid, []) if zone in bounds else []:
             for m, x, y in spawns.get((kind, e), []):
                 if m != zones[zone][1]:
                     continue
@@ -693,8 +854,14 @@ def write_zones():
                     return "%s (%.0f, %.0f)" % ((cr_name if kind == "c" else go_name).get(e, "?"), xp, yp)
         for kind, e in starters.get(qid, []):
             return (cr_name if kind == "c" else go_name).get(e, "")
+        if qid in qg and qid not in item_start:
+            n_, z_, x_, y_ = qg[qid]
+            return "%s (%s, %.0f, %.0f)" % (n_, zones[z_][0], x_, y_)
         # no NPC or object gives this quest: say what does (an item), and where it is handed in ("Welcome!" and "Warrior Training" had no location)
         pre = (item_start[qid] + " (item)") if qid in item_start else "no NPC gives it"
+        if qid not in item_start and zone in SEASON_ZONES:   # a holiday quest with no giver row in the quest tables: say which event, not "no NPC gives it"
+            pre = "Given during %s (its giver is not in the server data)" % SEASON_ZONES[zone]
+            return pre + ("; hand in to %s (%.0f, %.0f)" % (cr_name.get(ender_spot(qid, zone)[0], "?"), ender_spot(qid, zone)[1], ender_spot(qid, zone)[2]) if ender_spot(qid, zone) else "")
         if qid in RIDING_PAMPHLET_RACES:
             pre = "Riding Training Pamphlet (arrives in the mail)"
         sp = ender_spot(qid, zone)
@@ -714,10 +881,10 @@ def write_zones():
     locate_z = zone_locator()
 
     def where_xy(qid, zone):
-        if zone not in bounds:
+        if zone not in bounds and zone > 0:
             return ""
-        L, R, T, B = bounds[zone]
-        for kind, e in starters.get(qid, []):
+        L, R, T, B = bounds.get(zone, (0, 0, 0, 0))
+        for kind, e in starters.get(qid, []) if zone in bounds else []:
             for m, x, y in spawns.get((kind, e), []):
                 if m != zones[zone][1]:
                     continue
@@ -744,7 +911,63 @@ def write_zones():
             c = locate_z.cont(zones[z2][1], zones[z2][0], xp, yp)
             ld = locate_z.land(zones[z2][1], zones[z2][0], xp, yp)
             return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[z2][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
-        if not starters.get(qid):   # nobody gives it: put the pin where it is handed in
+        hand_ = QUEST_BY_HAND.get(qid, {}).get("pos")   # a spot given by hand (map, x, y): the Scarab Gong for "Bang a Gong!"
+        if hand_:
+            for z2, (L2, R2, T2, B2) in bounds.items():
+                if zones[z2][1] != hand_[0]:
+                    continue
+                xp, yp = (L2 - hand_[2]) / (L2 - R2) * 100, (T2 - hand_[1]) / (T2 - B2) * 100
+                if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    c = locate_z.cont(zones[z2][1], zones[z2][0], xp, yp)
+                    ld = locate_z.land(zones[z2][1], zones[z2][0], xp, yp)
+                    return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[z2][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+        # an item starts it: the pin goes where the item drops (that is where you begin), on the spawn nearest the middle of all the source's spawns in the zone;
+        # when the drop is unknown it falls through to where the quest is handed in
+        if qid in item_start and not starters.get(qid):
+            cand_ = []
+            for kind, e in item_src.get(qid, []):
+                for m, x, y in spawns.get((kind, e), []):
+                    for z2, (L2, R2, T2, B2) in bounds.items():
+                        if zones[z2][1] != m:
+                            continue
+                        xp, yp = (L2 - y) / (L2 - R2) * 100, (T2 - x) / (T2 - B2) * 100
+                        if 0 <= xp <= 100 and 0 <= yp <= 100:
+                            cand_.append((z2, xp, yp))
+            best_ = None
+            if cand_:
+                zsel = zone if any(c_[0] == zone for c_ in cand_) else max({c_[0] for c_ in cand_}, key=lambda z_: sum(1 for c_ in cand_ if c_[0] == z_))
+                pts_ = [c_ for c_ in cand_ if c_[0] == zsel]
+                mx_, my_ = sum(c_[1] for c_ in pts_) / len(pts_), sum(c_[2] for c_ in pts_) / len(pts_)
+                _, z2, xp, yp = min((abs(c_[1] - mx_) + abs(c_[2] - my_), c_[0], c_[1], c_[2]) for c_ in pts_)
+                best_ = (0, z2, xp, yp)
+            if best_:
+                _, z2, xp, yp = best_
+                c = locate_z.cont(zones[z2][1], zones[z2][0], xp, yp)
+                ld = locate_z.land(zones[z2][1], zones[z2][0], xp, yp)
+                return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[z2][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+        ins = inside_instance(qid)
+        door_ = ENTRANCE_POS.get(ins[0]) if ins else None
+        if door_:   # the giver stands inside an instance: pin the dungeon's door on the world map, the dungeon's name is the grey line under the giver (gw)
+            best_ = None
+            for z2, (L2, R2, T2, B2) in bounds.items():
+                if zones[z2][1] != door_[0]:
+                    continue
+                xp, yp = (L2 - door_[2]) / (L2 - R2) * 100, (T2 - door_[1]) / (T2 - B2) * 100
+                if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    off_ = max(abs(xp - 50), abs(yp - 50))
+                    if best_ is None or off_ < best_[0]:
+                        best_ = (off_, z2, xp, yp)
+            if best_:
+                _, z2, xp, yp = best_
+                c = locate_z.cont(zones[z2][1], zones[z2][0], xp, yp)
+                ld = locate_z.land(zones[z2][1], zones[z2][0], xp, yp)
+                return ",pz=%s,px=%.1f,py=%.1f%s%s,gw=%s" % (lua(zones[z2][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "", lua(inst_map_name[ins[0]]))
+        if not starters.get(qid) and qid in qg and qid not in item_start:   # the stock giver (EveryQuest_QuestGivers)
+            _, z_, xp, yp = qg[qid]
+            c = locate_z.cont(zones[z_][1], zones[z_][0], xp, yp)
+            ld = locate_z.land(zones[z_][1], zones[z_][0], xp, yp)
+            return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[z_][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+        if not starters.get(qid) and zone in bounds:   # nobody gives it: put the pin where it is handed in
             sp = ender_spot(qid, zone)
             if sp:
                 xp, yp = sp[1], sp[2]
@@ -779,22 +1002,39 @@ def write_zones():
     zone_skill = {int(r[0]): int(r[1]) for r in sql("SELECT ID, RequiredSkillID FROM quest_template_addon WHERE RequiredSkillID > 0")}
     byzone = defaultdict(list)
     for r in q_rows:
-        if eq_zone:
+        if int(r[0]) in SKIP_QUESTS:
+            continue
+        if int(r[0]) in season_of:
+            pass   # seasonal quests are always listed (EveryQuest and the obtainable check do not know most of them)
+        elif eq_zone:
             if int(r[0]) not in eq_zone:   # EveryQuest (the stock quest list) does not know it: not a quest of this game (Cataclysm leftovers, test quests, ...)
                 continue
         elif (int(r[4]) <= 0 and int(r[0]) not in obtainable) or int(r[0]) in dead_quests():
             continue
         qid, ttl, zone = int(r[0]), r[1], int(r[2])
-        if zone not in zones or (int(r[6]) & 4096) or (int(r[10]) & 1) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
+        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and zone not in SEASON_ZONES) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
                 or re.search(r'\[PLACEHOLDER\]|<[A-Z ]{3,}>|\bTODO\b', r[21] if len(r) > 21 else '', re.I):
             continue
         if qid in RIDING_PAMPHLET_RACES:
             continue   # hide the "Learn to Ride" pamphlet quests (item / mail started, no giver, only for some races)
+        if zone in SEASON_ZONES and where(qid, zone).startswith("Given during"):
+            continue   # a holiday quest nobody is known to give (no giver in the database or in EveryQuest_QuestGivers): hidden for now
         prev, nxt = int(r[8]), int(r[9])
         rewards = [int(x) for x in r[11:21] if int(x)]
         byzone[zone].append("{id=%d,t=%s,l=%d,a=%d,rm=%d,cm=%d,f=%d,alt={%s}%s%s,g=%s,pre=%s,fol=%s,obj=%s,r={%s}}" % (
-            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else [])) if a != qid and not related(qid, a)), (",sk=%d" % zone_skill[qid]) if qid in zone_skill else "", where_xy(qid, zone), lua(where(qid, zone)),
-            lua(title.get(prev, "") if prev > 0 else ""), lua(title.get(nxt, "") if nxt > 0 else ""), lua(objectives(r[0], r[21] if len(r) > 21 else "")), ",".join(str(x) for x in rewards)))
+            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else [])) if a != qid and not related(qid, a)), (",sk=%d" % zone_skill[qid]) if qid in zone_skill else "", where_xy(qid, zone), lua(QUEST_BY_HAND.get(qid, {}).get("g") or where(qid, zone)),
+            lua(title.get(prev, "") if prev > 0 else ""), lua(title.get(nxt, "") if nxt > 0 else ""), lua(QUEST_BY_HAND.get(qid, {}).get("obj") or objectives(r[0], r[21] if len(r) > 21 else "")), ",".join(str(x) for x in rewards)))
+        if qid in item_start and not starters.get(qid) and "note" not in QUEST_BY_HAND.get(qid, {}) and zone not in SEASON_ZONES:   # an item starts it: say so, say where it comes from and what the marker shows
+            _src = [cr_name.get(e_, "") for k_, e_ in item_src.get(qid, []) if k_ == "c"] + [go_name.get(e_, "") for k_, e_ in item_src.get(qid, []) if k_ == "g"]
+            _src = list(dict.fromkeys(n_ for n_ in _src if n_))
+            _drop = (("It comes from " + ", ".join(_src[:3]) + (" and others" if len(_src) > 3 else "") + ".") if _src else (("The item is a reward of the quest \"%s\"." % item_reward_of[qid]) if qid in item_reward_of else "The server data does not say where the item comes from."))
+            _where = "The marker shows one place you can get the item." if any(spawns.get(k_) for k_ in item_src.get(qid, [])) else ("The marker shows where it is handed in." if ender_spot(qid, zone) else "")
+            QUEST_BY_HAND.setdefault(qid, {})["note"] = "This quest starts from an item (%s), not from an NPC. %s %s" % (item_start[qid], _drop, _where)
+        if qid in QUEST_BY_HAND:
+            _s = byzone[zone][-1]
+            _i = _s.rfind(",r={")
+            _extra = (",un=1" if QUEST_BY_HAND[qid].get("un") else "") + (",note=" + lua(QUEST_BY_HAND[qid]["note"]) if QUEST_BY_HAND[qid].get("note") else "")
+            byzone[zone][-1] = _s[:_i] + _extra + _s[_i:]
         byzone[zone].append(("lvl", int(r[3]) or int(r[4])))
     lines = ["-- GENERATED by tools/make-lore-master-data.py from the server's quest_template (+ quest_template_addon), creature / gameobject starters and AreaTable / WorldMapArea.dbc. Do not edit by hand.",
              "-- LM_Zones = { { id, name, map, lvl = typical level (median of the quests' minimum levels), quests = { {id, t=title, l=level, a=min level, rm=race mask (0 all), cm=class mask (0 all), f=faction (0 both, 1 Alliance, 2 Horde), g=giver (x, y on the zone map), pre, fol, obj, r={reward ids}} } } }",
@@ -803,8 +1043,12 @@ def write_zones():
     for zone, items in byzone.items():
         quests = [i for i in items if isinstance(i, str)]
         lv = sorted(i[1] for i in items if not isinstance(i, str))
-        zl.append((lv[len(lv) // 2] if lv else 0, zones[zone][0], zone, quests))
+        zl.append((0 if zone < 0 else (lv[len(lv) // 2] if lv else 0), SEASON_ZONES[zone] if zone in SEASON_ZONES else (TRADE_SORTS[zone] if zone < 0 else zones[zone][0]), zone, quests))
     for lvl, name, zone, quests in sorted(zl):
+        if zone < 0:   # a profession: its quests are listed under the name of the skill, only for characters that have it; a season: always listed
+            sd_ = SEASON_DATES.get(name) if zone in SEASON_ZONES else None
+            lines.append("{id=%d,name=%s,%s=1%s,map=-1,lvl=0,quests={\n%s}}," % (zone, lua(name), "season" if zone in SEASON_ZONES else "trade", (",so=%d,dt=%s" % (sd_[0], lua(sd_[1]))) if sd_ else "", ",\n".join(quests)))
+            continue
         lines.append("{id=%d,name=%s%s,map=%d,lvl=%d,quests={\n%s}}," % (zone, lua(short_zone(name)), (",zn=" + lua(name)) if short_zone(name) != name else "", zones[zone][1], lvl, ",\n".join(quests)))
     lines.append("}")
     open(OUT_ZONES, "w", encoding="utf8").write("\n".join(lines) + "\n")
@@ -1037,7 +1281,7 @@ def main():
             if g == 0:
                 for item, ref, chance in members:
                     if ref and depth < 4:
-                        sub = expand(table.get(ref, []), table, depth + 1)
+                        sub = expand(refs.get(ref, []), table, depth + 1)
                         for i, c in sub.items():
                             out[i] = max(out.get(i, 0), c if chance == 0 else c * chance / 100.0)
                     elif item:
@@ -1240,6 +1484,7 @@ def main():
             parts.append("{name=%s,entries={%s},loot={%s}}" % (lua(b["name"]), ",".join(str(x) for x in sorted(allents)), ",".join(vs)))
             count_b += 1
         qs = []
+        qlv = []   # the level each quest asks for, to split a classic raid's quests from its level 80 ones
         for q in sorted(quests.get(mid, []), key=lambda d: (d["attain"], d["level"], d["id"], d["faction"])):
             alts, extra = alt_info(q["id"], q["loc"])
             skill_id = next((skill_of[i] for i in [q["id"]] + alts if i in skill_of), 0)
@@ -1260,8 +1505,12 @@ def main():
                             if fl_:
                                 pin = ",im=%d,il=%d,ix=%.1f,iy=%.1f" % (mid, fl_[0], fl_[1], fl_[2])
             loc = q["loc"] + (("\n" if q["loc"] else "") + "Also given by: " + "; ".join(extra) if extra else "")
+            qlv.append(q["attain"])
             qs.append(("{id=%d,t=%s,l=%d,a=%d,cm=%d,f=%d,alt={%s}" + skill + pin + ",loc=%s,aim=%s,note=%s,pre=%s,fol=%s,r={%s}}") % (q["id"], lua(q["title"]), q["level"], q["attain"], class_mask.get(q["id"], 0), q["faction"],
                       ",".join(str(x) for x in alts), lua(loc), lua(objectives(q["id"], q["aim"]) if q["id"] else q["aim"]), lua(q["note"]), lua(q["pre"]), lua(q["fol"]), ",".join(str(r) for r in q["rewards"])))
+        if mid in CLASSIC_RAIDS:   # quests up to level 60 belong to the level 60 entry, the rest stay on the level 80 one
+            qs60 = [x for x, lv in zip(qs, qlv) if lv <= 60]
+            qs = [x for x, lv in zip(qs, qlv) if lv > 60]
         lo = rec = LEVELS.get(mid, 0)
         entrance_zone = ENTRANCE_ZONES.get(mid, "")
         door = ""   # a map marker for the entrance: the same pz / px / py / cx / cy / lx / ly fields a quest has
@@ -1278,6 +1527,25 @@ def main():
                 door = pin_text(m_, entrance_zone, xy_[0], xy_[1])
         mp_ = ",".join("{k=%s,n=%s,l={%s}}" % (lua(d["key"]), lua(d["label"]), ",".join(lua(x) for x in d["legend"])) for d in atlas.get(mid, []))
         lines.append("{map=%d,name=%s%s,kind=%d,exp=%d,lvl=%d,rec=%d,ord=%d,zone=%s%s,maps={%s},bosses={\n%s},quests={\n%s}}," % (mid, lua(short_name(name)), (",zn=" + lua(name)) if short_name(name) != name else "", kind, expansion(mid), lo, rec, ORDER.index(mid) if mid in ORDER else 999, lua(entrance_zone), door, mp_, ",\n".join(parts), ",\n".join(qs)))
+        if mid in CLASSIC_RAIDS:   # the level 60 version of this raid, with the loot the server really gives
+            cname, ord_shift, cbosses = CLASSIC_RAIDS[mid]
+            cparts = []
+            for bname, bents, chest in cbosses:
+                items = {}
+                for e_ in bents:
+                    for i_, c_ in loot_of(e_).items():
+                        items[i_] = max(items.get(i_, 0), c_)
+                if chest:
+                    crow = [(int(i_), int(r_), float(c_), int(g_)) for i_, r_, c_, g_ in sql("SELECT Item, Reference, Chance, GroupId FROM gameobject_loot_template WHERE Entry = %d" % chest)]
+                    for i_, c_ in expand(crow, loot).items():
+                        items[i_] = max(items.get(i_, 0), c_)
+                flat = []
+                for item, chance in sorted(items.items(), key=lambda kv: (-kv[1], kv[0])):
+                    flat += [item, int(round(chance * 10))]
+                    count_i += 1
+                cparts.append("{name=%s,entries={%s},loot={[0]={%s}}}" % (lua(bname), ",".join(str(x) for x in bents), ",".join(str(x) for x in flat)))
+                count_b += 1
+            lines.append("{map=%d,name=%s,kind=%d,exp=1,lvl=60,rec=60,ord=%d,zone=%s%s,maps={%s},bosses={\n%s},quests={\n%s}}," % (mid, lua(cname), kind, (ORDER.index(531) + 1) if ord_shift > 0 else (ORDER.index(409) - 1), lua(entrance_zone), door, mp_, ",\n".join(cparts), ",\n".join(qs60)))
     lines.append("}")
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     open(OUT, "w", encoding="utf8").write("\n".join(lines) + "\n")

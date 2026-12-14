@@ -1,6 +1,6 @@
 # Will Scarlet's Lore Master
 
-An addon for World of Warcraft WOTLK v3.3.5a to add an ingame journal tracking all quests completed in the world, including dungeons and raids.
+An addon for World of Warcraft WOTLK v3.3.5a to add a journal tracking all quests in the game.
 
 | | |
 |---|---|

@@ -26,6 +26,10 @@
 - **Maps:** matched Atlas map to instance by area id -> map id, then by name; forced mappings in `ATLAS_MAP_OVERRIDES` (Tempest Keep: The Eye 550, Arcatraz 552; Hellfire Citadel 540-544; Coilfang 545-548; Caverns of Time 269/534/560/595; Auchindoun entrance). Strict name matching: loose matching wrongly attached Tempest Keep wing maps to every Tempest Keep dungeon.
 - **Entrance markers:** position from `areatrigger_teleport` + `AreaTrigger.dbc` on the zone maps. `ENTRANCE_POS` keeps the first trigger per instance; `PREFERRED_DOOR={329:2216}` (Stratholme main gate); `DOOR_BY_HAND={608:("Dalaran",66.7,68.4)}` (Violet Hold, Dalaran has no map rectangle); `ENTRANCE_OVERRIDES` fixes which zone an entrance belongs to. `locate.xy_in` clamps to 1..99 with a 15-point fallback for doors just off a map edge.
 
+## Profession quests (2026-12-13)
+- The generator takes the quests filed under a profession sort in `quest_template` (`TRADE_SORTS` in `tools/make-lore-master-data.py`: Herbalism, Fishing, Blacksmithing, Alchemy, Leatherworking, Engineering, Tailoring, Cooking, First Aid, Jewelcrafting) and writes each skill as an entry of `LM_Zones` with `trade=1`, `map=-1` (negative id = the quest sort). Their pins come from where the giver really stands. Enchanting, Mining and Skinning have no quests in the data.
+- The addon lists a profession entry in the Zones tab, under "Professions", only when the character has that skill (`mySkills`).
+
 ## Changes of 2026-12-11 / 12 (generator + addon)
 Generator (`tools/make-lore-master-data.py`):
 - **Objectives are the real ones.** `objectives(qid, fallback)` builds the objective text from `quest_template`: one line per requirement ("Kill 6 Rockjaw Trogg", "Collect 8 Tough Wolf Meat", "Use <object>"; `ObjectiveText` replaces the creature name when set), or, for a quest with no requirement (talk / report quests), the whole `LogDescription` (no 220-character cut). Used for zone quests (`obj`) AND for dungeon quests that have a database id (`aim`, replacing the AtlasQuest text; AtlasQuest notes stay).
@@ -45,8 +49,27 @@ Addon:
 - The map tab, markers and chain display were written and tested only with stubs, not in the real client by Claude.
 - Vault of Archavon's marker is in Icecrown, it belongs in Wintergrasp (not a zone in the data).
 - Some hand-corrected entrances may be a little off (Blackrock Depths, Violet Hold from memory); the Ruins of Ahn'Qiraj marker sits at Silithus (29.5, 99).
-- Counts at last generation (2026-12-12): 74 instances, 500 dungeon quests, 74 zones, 5,080 zone quests, 1,520 chains (5,009 quests in them).
+- Counts at last generation (2026-12-13): 74 instances, 500 dungeon quests, 84 entries in Zones.lua (74 zones + 10 professions), 5,214 quests, 1,555 chains (5,074 quests in them).
 
 ## If you publish it
 - Say in the README that the data is from an AzerothCore server (already there). Keep the Atlas credit. Consider whether 36 MB of maps is acceptable for the target; the images can be dropped (the Map tab hides itself when an instance has no `maps`).
 - Regenerate the data right before publishing so it matches the server.
+
+## Level 60 Naxxramas and Onyxia (2026-12-13)
+`CLASSIC_RAIDS` in `tools/make-lore-master-data.py` adds two extra Dungeons-tab entries next to the 80 versions: "Naxxramas" (40 players, the mod-vanilla-naxxramas creatures 351000-351040) and "Onyxia's Lair" (loot table 54003). Loot is read straight from the server's loot tables (AtlasLoot has no list for the 60 versions); the Four Horsemen add their chest (gameobject_loot_template 361000). The 60 entries have no quests (the quests stay on the 80 entries). Also fixed: a group-0 loot row pointing at a reference table now looks in reference_loot_template.
+
+Quests up to level 60 of a raid in CLASSIC_RAIDS are shown on its level 60 entry only (Onyxia: Victory for the Horde / Alliance, The Forging of Quel'Serrar); the level 80 entry keeps the rest.
+
+## Seasons (2026-12-13)
+A "Seasons" group under Professions in the Zones tab: one entry per holiday / event (Brewfest, Hallow's End, Winter Veil, Lunar Festival, ...), always shown. A quest lands there when its quest sort is a holiday sort (`SEASON_SORTS`) or it is in game_event_seasonal_questrelation / game_event_creature_quest / game_event_gameobject_quest (`season_quests()` in the generator). Daily and repeatable quests ARE listed here (they are hidden elsewhere). The quests leave their old zone entry. Synthetic zone ids -1000 and below.
+
+Unobtainable (2026-12-13): quests in QUEST_BY_HAND with "un": True get un=1: an orange "Unobtainable" tag in the list and the details title, not counted in progress, and a "Hide unobtainable" checkbox (LM_DB.hideUnob) at the top of the quest list.
+
+## Givers for quests with no giver row (2026-12-13)
+`EveryQuest_QuestGivers/data.lua` (LM_EQ_DIR) lists the stock giver NPC, zone and coordinates of ~6,200 quests (format: key = x*100 + y*100 digits; value `npcId \x1f name \x1f count \x1f questId%flag...`). The generator uses it as a fallback (`qg`) for quests that have no creature / object / item starter in the database: giver text and map pin. Holiday quests still without a giver say "Given during <event> (its giver is not in the server data)". EveryQuest_World_Events and EveryQuest_Professions only list quests per event / profession, no givers.
+
+Filters (2026-12-13): a cog button left of the close X opens a menu (Hide completed quests / Hide unobtainable quests); the checkboxes at the bottom of the quest list are gone and the list shows 13 rows.
+
+Seasons: a holiday quest with no known giver ("Given during ...") is hidden for now (generator, loop over q_rows).
+
+Seasons (2026-12-13): SEASON_DATES in the generator gives each holiday a calendar order (so) and a date text (dt), shown after "Seasonal Event" in the details header; the list is in calendar order, Darkmoon Faire first.

@@ -3,7 +3,7 @@
 -- Dungeons tab: instances by level, each with Quests and Rewards; Zones tab: overworld zones by level with the quests you can still do.
 -- /lm or /loremaster   open / close        /lm minimap   show / hide the minimap button
 local ADDON = "WillScarlet_LoreMaster"
-local ROWH, INST_ROWS, BOSS_ROWS, LOOT_ROWS, QUEST_ROWS, QROWH = 22, 20, 19, 13, 12, 30
+local ROWH, INST_ROWS, BOSS_ROWS, LOOT_ROWS, QUEST_ROWS, QROWH = 22, 20, 19, 13, 13, 30
 local sel = { mode = "dungeons", inst = 1, zone = 1, boss = 1, variant = 0, quest = nil, tab = "quests" }
 local f, instList, bossBtns, varBtns, lootRows, questRows = nil, {}, {}, {}, {}, {}
 local inLog, doneQuests, scanning, lastScan = {}, {}, false, 0
@@ -160,6 +160,13 @@ local function ClassOk(q)
     return bit.band(q.cm, myClass) ~= 0
 end
 
+-- the level a quest really asks for: its minimum level, or (when the game gives it no minimum, as with most Darkmoon Faire quests: "requires 1") the quest's own level
+local function ReqLevel(q)
+    local a, l = q.a or 0, q.l or 0   -- a placeholder quest (a chain step the data does not hold) has no level
+    if a <= 1 and l > 1 then return l end
+    return a
+end
+
 local function QuestVisible(q)
     if not ClassOk(q) or not SkillOk(q) then return false end   -- a class quest of another class, or one for a profession you do not have
     if q.rm then   -- a zone quest: race / class masks (0 = everybody)
@@ -173,10 +180,10 @@ local function QuestVisible(q)
             local fac = UnitFactionGroup("player")
             if (q.f == 1 and fac ~= "Alliance") or (q.f == 2 and fac ~= "Horde") then return false end
         end
-        if LM_DB.reachable and q.a > UnitLevel("player") then return false end
+        if LM_DB.reachable and ReqLevel(q) > UnitLevel("player") then return false end
         return true
     end
-    if LM_DB.reachable and q.a > UnitLevel("player") then return false end
+    if LM_DB.reachable and ReqLevel(q) > UnitLevel("player") then return false end
     if q.f == 0 then return true end
     local fac = UnitFactionGroup("player")
     return (q.f == 1 and fac == "Alliance") or (q.f == 2 and fac == "Horde")
@@ -360,7 +367,7 @@ end
 local function Progress(e)
     local done, total = 0, 0
     for _, q in ipairs(e.quests) do
-        if QuestVisible(q) then
+        if QuestVisible(q) and not q.un then   -- an unobtainable quest can never be done: it does not count
             total = total + 1
             if QuestState(q) == 4 then done = done + 1 end
         end
@@ -370,7 +377,7 @@ end
 
 -- the left list: dungeons / raids or zones, grouped by expansion (a divider line names each group), by level inside a group.
 -- A zone that is mostly the other faction's (you can do 3 quests or fewer there, 8 or more are not for you) is left out unless you have progress there.
-local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King" }
+local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King", [4] = "Professions", [5] = "Seasons" }
 local ZONE_EXP = { [0] = 1, [1] = 1, [530] = 2, [571] = 3 }   -- by the map a zone is on
 
 local function BuildInstList()
@@ -390,13 +397,21 @@ local function BuildInstList()
                 end)
             end
             local savedLevelFilter = LM_DB.reachable
-            LM_DB.reachable = false   -- "Within my level" changes the counts, not which zones are listed
+            LM_DB.reachable = false   -- "Hide quests over level" changes the counts, not which zones are listed
             local done, total = Progress(z)
             LM_DB.reachable = savedLevelFilter
             local hasLog = false
             for _, q in ipairs(z.quests) do if inLog[q.id] then hasLog = true break end end
             local foreign = #z.quests - total
-            if total > 0 and not instanceNames[z.name] and not (total <= 3 and foreign >= 8 and done == 0 and not hasLog) then
+            if z.trade then   -- a profession: listed only when your character has the skill
+                if total > 0 and mySkills[z.name] then
+                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 4, kind = 1, ord = 0, e = z })
+                end
+            elseif z.season then   -- a holiday / event: always listed
+                if total > 0 then
+                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 5, kind = 1, ord = z.so or 99, e = z })
+                end
+            elseif total > 0 and not instanceNames[z.name] and not (total <= 3 and foreign >= 8 and done == 0 and not hasLog) then
                 table.insert(items, { idx = i, name = z.name, zn = z.zn, lvl = z.lvl, exp = ZONE_EXP[z.map] or 1, kind = 1, ord = 0, e = z })
             end
         end
@@ -520,7 +535,7 @@ end
 local function QuestList(e)
     local out = {}
     for _, q in ipairs(e.quests) do
-        if QuestVisible(q) and not (LM_DB.hideDone and QuestState(q) == 4) then table.insert(out, q) end
+        if QuestVisible(q) and not (LM_DB.hideDone and QuestState(q) == 4) and not (LM_DB.hideUnob and q.un) then table.insert(out, q) end
     end
     return out
 end
@@ -648,7 +663,9 @@ local function RefreshDetail(q)
         return
     end
     f.detailTitle:SetText(q.t)
-    f.detailState:SetText(STATE_TEXT[QuestState(q)])
+    local st = QuestState(q)
+    if q.un then f.detailState:SetText("|cffff8000Unobtainable|r" .. (st ~= 0 and ("  -  " .. STATE_TEXT[st]) or ""))
+    else f.detailState:SetText(STATE_TEXT[st]) end
     local lines = {}
     local function add(head, body)
         if body and body ~= "" and body ~= "None" then table.insert(lines, "|cffffd100" .. head .. "|r\n" .. body) end
@@ -658,9 +675,21 @@ local function RefreshDetail(q)
     -- who starts it (the name only), and beneath it in grey where: zone and coordinates, printed once
     local starter = q.loc or q.g
     if starter and starter ~= "" and starter ~= "None" then
+        -- dungeon quests carry "Name (Zone - Place; 11,33)" or "Name (Instance; [4])": keep the name, hand the place on as the grey line
+        local first, rest = starter:match("^([^\n]*)(.*)$")
+        local nm, loc, trail = first:match("^(.-)%s*%(([^()]-;[^()]*)%)(.*)$")
+        local textWhere
+        if nm then
+            local zone, tail = loc:match("^(.-)%s*;%s*(.*)$")
+            local cx, cy = tail:match("^(%d+),%s*(%d+)")
+            textWhere = zone .. (cx and string.format(" (%s, %s)", cx, cy) or "")
+            trail = trail:gsub("^[%.%s]+", "")
+            starter = nm .. (trail ~= "" and (" - " .. trail) or "") .. rest
+        end
         starter = starter:gsub("%s*%(%d+, ?%d+%)", "")
-        local where
-        if q.pz then where = string.format("%s (%.0f, %.0f)", q.pz, q.px, q.py)
+        local where = textWhere
+        if q.gw then where = q.gw   -- a giver inside a dungeon: the dungeon's name (the pin is its door)
+        elseif q.pz then where = string.format("%s (%.0f, %.0f)", q.pz, q.px, q.py)
         elseif q.im then where = string.format("Inside the instance (%.0f, %.0f)", q.ix, q.iy) end
         table.insert(lines, "|cffffd100Giver|r\n" .. starter .. (where and ("\n|cff909090" .. where .. "|r") or ""))
     elseif q.pz then table.insert(lines, string.format("|cffffd100Map|r\n%s (%.0f, %.0f)", q.pz, q.px, q.py))
@@ -689,7 +718,7 @@ local function RefreshQuests(inst)
             row:Show(); row.q = q
             local state = QuestState(q)
             local c = GetQuestDifficultyColor and GetQuestDifficultyColor(q.l > 0 and q.l or q.a) or { r = 1, g = 1, b = 1 }
-            row.text:SetText(q.t)
+            row.text:SetText(q.t .. (q.un and "  |cffff8000Unobtainable|r" or ""))
             if state == 4 then row.text:SetTextColor(0.45, 0.8, 0.45)
             elseif state == 1 or state == 2 then row.text:SetTextColor(1, 0.82, 0)   -- in your quest log
             elseif state == 3 then row.text:SetTextColor(1, 0.25, 0.25)
@@ -763,7 +792,9 @@ Refresh = function()
     f.title:SetText(e.name)
     local done, total = Progress(e)
     if zones then
-        f.sub:SetText(string.format("Around level %d   |cff909090%d quests left of %d for you|r", e.lvl, total - done, total))
+        f.sub:SetText(e.trade and string.format("Profession quests   |cff909090%d quests left of %d for you|r", total - done, total)
+            or e.season and string.format("%s   |cff909090%d quests left of %d for you|r", e.dt or "Seasonal Event", total - done, total)
+            or string.format("Around level %d   |cff909090%d quests left of %d for you|r", e.lvl, total - done, total))
     else
         f.sub:SetText(string.format("%s, level %d   |cff909090%d bosses, %d quests%s|r", EXP_NAMES[e.exp], e.lvl, #e.bosses, total, total > 0 and string.format(" (%d done)", done) or ""))
     end
@@ -793,9 +824,6 @@ Refresh = function()
         if e.bosses[sel.boss] then RefreshLoot(e, e.bosses[sel.boss]) else f.noLoot:Show() end
     else
         f.lootScroll:Hide()
-        f.cbDone:SetChecked(LM_DB.hideDone)
-        _G["LMOptCBText"]:SetText("Within my level")
-        f.cbOpt:SetChecked(LM_DB.reachable)
         RefreshQuests(e)
     end
 end
@@ -877,6 +905,46 @@ local function Build()
     f:Hide()
     tinsert(UISpecialFrames, "LMFrame")
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton"); close:SetPoint("TOPRIGHT", -4, -4)
+    -- the cog left of the X: the quest filters
+    local cog = CreateFrame("Button", "LMCogButton", f)
+    Size(cog, 20, 20); cog:SetPoint("RIGHT", close, "LEFT", 4, 0)
+    cog:SetNormalTexture("Interface\\Buttons\\UI-OptionsButton"); cog:SetPushedTexture("Interface\\Buttons\\UI-OptionsButton"); cog:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+    cog:GetPushedTexture():SetVertexColor(0.7, 0.7, 0.7)
+    -- the filter menu is a small panel of our own (the stock dropdown closed only now and then): it closes on ANY click outside it, on Esc, or when the window closes
+    local cogMenu = CreateFrame("Frame", "LMCogMenu", UIParent)
+    cogMenu:SetFrameStrata("FULLSCREEN_DIALOG"); cogMenu:SetFrameLevel(20); cogMenu:Hide(); Size(cogMenu, 210, 100)
+    cogMenu:SetBackdrop({ bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    cogMenu:EnableMouse(true)
+    local catcher = CreateFrame("Button", nil, UIParent)   -- invisible, covers the screen behind the menu: a click on it closes the menu
+    catcher:SetAllPoints(UIParent); catcher:SetFrameStrata("FULLSCREEN_DIALOG"); catcher:SetFrameLevel(10); catcher:Hide()
+    catcher:RegisterForClicks("AnyUp")
+    catcher:SetScript("OnClick", function() cogMenu:Hide() end)
+    cogMenu:SetScript("OnShow", function() catcher:Show() end)
+    cogMenu:SetScript("OnHide", function() catcher:Hide() end)
+    f:HookScript("OnHide", function() cogMenu:Hide() end)
+    local function Refilter() sel.quest = nil; BuildInstList(); ResetScroll(f.questScroll); Refresh() end
+    local cogItems = {
+        { "Hide completed quests", "hideDone" },
+        { "Hide quests over my level", "reachable" },
+        { "Hide unobtainable quests", "hideUnob" },
+    }
+    local cogChecks = {}
+    for n, it in ipairs(cogItems) do
+        local cb = CreateFrame("CheckButton", "LMCogCB" .. n, cogMenu, "UICheckButtonTemplate")
+        Size(cb, 22, 22); cb:SetPoint("TOPLEFT", 8, -6 - (n - 1) * 22)
+        _G["LMCogCB" .. n .. "Text"]:SetText(it[1]); _G["LMCogCB" .. n .. "Text"]:SetFontObject(GameFontNormalSmall)
+        cb:SetScript("OnClick", function(self) LM_DB[it[2]] = self:GetChecked() and true or false; Refilter() end)
+        cogChecks[n] = cb
+    end
+    Size(cogMenu, 210, 12 + #cogItems * 22 + 6)
+    cog:SetScript("OnClick", function(self)
+        if cogMenu:IsShown() then cogMenu:Hide() return end
+        for n, it in ipairs(cogItems) do cogChecks[n]:SetChecked(LM_DB[it[2]]) end
+        cogMenu:ClearAllPoints(); cogMenu:SetPoint("TOPRIGHT", self, "BOTTOMRIGHT", 6, -2)
+        cogMenu:Show()
+    end)
+    cog:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_BOTTOM"); GameTooltip:SetText("Filters"); GameTooltip:Show() end)
+    cog:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     -- header banner
     local banner = f:CreateTexture(nil, "ARTWORK"); banner:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Header"); Size(banner, 300, 64); banner:SetPoint("TOP", f, "TOP", 0, 12)
@@ -885,8 +953,8 @@ local function Build()
     -- instance list panel
     local lp = MakePanel(f, 18, -34, 214, 506)
     f.instScroll = CreateFrame("ScrollFrame", "LMInstScroll", lp, "FauxScrollFrameTemplate")
-    f.modeD = CreateFrame("Button", nil, lp, "UIPanelButtonTemplate"); Size(f.modeD, 98, 24); f.modeD:SetPoint("TOPLEFT", 6, -6); f.modeD:SetText("Dungeons")
-    f.modeZ = CreateFrame("Button", nil, lp, "UIPanelButtonTemplate"); Size(f.modeZ, 98, 24); f.modeZ:SetPoint("TOPLEFT", 108, -6); f.modeZ:SetText("Zones")
+    f.modeD = CreateFrame("Button", nil, lp, "UIPanelButtonTemplate"); Size(f.modeD, 98, 24); f.modeD:SetPoint("TOPLEFT", 108, -6); f.modeD:SetText("Dungeons")
+    f.modeZ = CreateFrame("Button", nil, lp, "UIPanelButtonTemplate"); Size(f.modeZ, 98, 24); f.modeZ:SetPoint("TOPLEFT", 6, -6); f.modeZ:SetText("Zones")
     f.modeD:SetScript("OnClick", function() SetMode("dungeons") end)
     f.modeZ:SetScript("OnClick", function() SetMode("zones") end)
     MakeLine(lp, 6, -34, 196)
@@ -965,17 +1033,6 @@ local function Build()
     f.questPanel = MakePanel(mp, 8, -62, 300, 432)
     local ql = f.questPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); ql:SetPoint("TOPLEFT", 10, -8); ql:SetText("Quests"); ql:SetTextColor(GOLD[1], GOLD[2], GOLD[3])
     MakeLine(f.questPanel, 6, -26, 288)
-    MakeLine(f.questPanel, 6, -396, 288)
-    f.cbDone = CreateFrame("CheckButton", "LMDoneCB", f.questPanel, "UICheckButtonTemplate"); f.cbDone:SetPoint("BOTTOMLEFT", 6, 6); Size(f.cbDone, 22, 22)
-    _G["LMDoneCBText"]:SetText("Hide completed"); _G["LMDoneCBText"]:SetFontObject(GameFontNormalSmall)
-    f.cbDone:SetScript("OnClick", function(self) LM_DB.hideDone = self:GetChecked() and true or false; sel.quest = nil; ResetScroll(f.questScroll); Refresh() end)
-    f.cbOpt = CreateFrame("CheckButton", "LMOptCB", f.questPanel, "UICheckButtonTemplate"); f.cbOpt:SetPoint("BOTTOMLEFT", 150, 6); Size(f.cbOpt, 22, 22)
-    _G["LMOptCBText"]:SetFontObject(GameFontNormalSmall)
-    f.cbOpt:SetScript("OnClick", function(self)
-        local on = self:GetChecked() and true or false
-        LM_DB.reachable = on
-        sel.quest = nil; BuildInstList(); ResetScroll(f.questScroll); ResetScroll(f.instScroll); Refresh()
-    end)
     f.questScroll = CreateFrame("ScrollFrame", "LMQuestScroll", f.questPanel, "FauxScrollFrameTemplate")
     f.questScroll:SetPoint("TOPLEFT", 6, -30); Size(f.questScroll, 266, QUEST_ROWS * QROWH)
     f.questScroll:SetScript("OnVerticalScroll", function(self, offset) FauxScrollFrame_OnVerticalScroll(self, offset, QROWH, Refresh) end)
@@ -1154,7 +1211,9 @@ ev:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         if (...) ~= ADDON then return end
         LM_DB = LM_DB or {}
-        if LM_DB.hideDone == nil then LM_DB.hideDone = true end
+        if LM_DB.hideDone == nil then LM_DB.hideDone = false end
+        if LM_DB.hideUnob == nil then LM_DB.hideUnob = true end
+        if LM_DB.reachable == nil then LM_DB.reachable = true end
         MakeMinimapButton()
     elseif event == "SKILL_LINES_CHANGED" then
         if f and f:IsShown() then ScanSkills(); BuildInstList(); Refresh() end

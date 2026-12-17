@@ -313,21 +313,7 @@ local function UpdatePins()
     local n = 0
     for _, t in ipairs(targets) do
         local px, py
-        if t.im then                                                            -- a spot inside an instance: only on that instance's own map (and floor)
-            local _, _, _, _, _, _, _, instId = GetInstanceInfo()
-            if IsInInstance() and instId == t.im and GetNumDungeonMapLevels() > 0 and GetCurrentMapDungeonLevel() == t.il then px, py = t.x, t.y end
-        elseif t.c == c and t.z == z then px, py = t.x, t.y                     -- the zone's own map
-        elseif t.c == c and z == 0 and t.cx then px, py = t.cx, t.cy            -- the continent map
-        elseif c == 0 or c == -1 then                                           -- the Azeroth / whole world map: placed inside the continent's area of that map
-            local fx, fy = (t.lx or t.cx or 50) / 100, (t.ly or t.cy or 50) / 100   -- position inside the continent's land outline
-            local hr = ViewRect(c, t.c)
-            if hr and hr[3] and hr[3] > 0 and hr[4] > 0 then
-                px, py = (hr[1] + hr[3] * fx) * 100, (hr[2] + hr[4] * fy) * 100
-            elseif WORLDVIEW[c] and WORLDVIEW[c][t.c] then
-                local r = WORLDVIEW[c][t.c]
-                px, py = r[1] + (r[3] - r[1]) * fx, r[2] + (r[4] - r[2]) * fy
-            end
-        end
+        if t.c == c and t.z == z then px, py = t.x, t.y end                     -- pins show on the ZONE map only (not on continent, world or instance maps)
         if px then
             n = n + 1
             local p = pins[n]
@@ -369,7 +355,7 @@ end
 local function ShowInInstance(q, journal)
     EnsureClearBtn()
     for k, t in ipairs(targets) do if t.id == q.id then table.remove(targets, k) break end end
-    table.insert(targets, { id = q.id, im = q.im, il = q.il, x = q.ix, y = q.iy, title = q.t, icon = q.icon })
+    table.insert(targets, { id = q.id, im = q.im, il = q.il, ix = q.ix, iy = q.iy, title = q.t, icon = q.icon })
     local instName = "its instance"
     for _, inst in ipairs(LM_Data) do if inst.map == q.im then instName = inst.name end end
     local _, _, _, _, _, _, _, instId = GetInstanceInfo()
@@ -386,20 +372,36 @@ local function ShowInInstance(q, journal)
     end
 end
 
+-- the door of an instance (its entrance on a zone map), or nil
+local function InstDoor(mapId)
+    for _, inst in ipairs(LM_Data) do if inst.map == mapId and inst.pz then return inst end end
+end
+-- can this place be marked on a zone map? (a zone position, or a giver inside an instance whose door is known)
+local function Markable(r)
+    return r and (r.pz or (r.im and InstDoor(r.im))) and true or false
+end
+
 local function ShowOnMap(q, journal)
-    if q and q.im and not q.pz then return ShowInInstance(q, journal) end
+    local doorOf
+    if q and q.im and not q.pz then
+        -- a giver INSIDE an instance: inside it the marker goes on the instance's own map; outside it marks the instance's door on the world map
+        doorOf = InstDoor(q.im)
+        if not doorOf then return ShowInInstance(q, journal) end
+        q = setmetatable({ pz = doorOf.pz, px = doorOf.px, py = doorOf.py, cx = doorOf.cx, cy = doorOf.cy, lx = doorOf.lx, ly = doorOf.ly }, { __index = q })
+    end
     if not q or not q.pz then return end
     for c = 1, 4 do
         for i, name in ipairs({ GetMapZones(c) }) do
             if name == q.pz then
                 EnsureClearBtn()
                 for k, t in ipairs(targets) do if t.id == q.id then table.remove(targets, k) break end end
-                table.insert(targets, { id = q.id, c = c, z = i, x = q.px, y = q.py, cx = q.cx, cy = q.cy, lx = q.lx, ly = q.ly, title = q.t, icon = q.icon })
+                table.insert(targets, { id = q.id, c = c, z = i, x = q.px, y = q.py, cx = q.cx, cy = q.cy, lx = q.lx, ly = q.ly, title = q.t, icon = q.icon, im = q.im, il = q.il, ix = q.ix, iy = q.iy })
                 if journal then journal:Hide() end
                 ShowUIPanel(WorldMapFrame)
                 SetMapZoom(c, i)
                 UpdatePins()
-                Print(string.format("marked %s on the %s map (%s, %.0f / %.0f). Right-click a marker or use /lm clear to remove.", q.t, q.pz, q.pz, q.px, q.py))
+                if doorOf then Print(string.format("%s starts inside %s: marked its door on the %s map (%.0f / %.0f). Right-click a marker or use /lm clear to remove.", q.t, doorOf.name, q.pz, q.px, q.py))
+                else Print(string.format("marked %s on the %s map (%s, %.0f / %.0f). Right-click a marker or use /lm clear to remove.", q.t, q.pz, q.pz, q.px, q.py)) end
                 return
             end
         end
@@ -408,6 +410,19 @@ local function ShowOnMap(q, journal)
 end
 
 -- ------------------------------------------------------------------------------------------------ data helpers
+-- Zones search box: only quests whose name or giver holds the text (plain, ignoring case); the zone list keeps only the zones that have one
+local search = ""
+local function SearchHit(q)
+    if search == "" then return true end
+    return (q.t or ""):lower():find(search, 1, true) ~= nil or (q.g or ""):lower():find(search, 1, true) ~= nil
+end
+local function ZoneHasHit(e)
+    for _, q in ipairs(e.quests) do
+        if SearchHit(q) and QuestVisible(q) and not (LM_DB.hideDone and QuestState(q) == 4) and not (LM_DB.hideUnob and q.un) then return true end
+    end
+    return false
+end
+
 local function Progress(e)
     local done, total = 0, 0
     for _, q in ipairs(e.quests) do
@@ -468,6 +483,11 @@ local function BuildInstList()
         for i, inst in ipairs(LM_Data) do
             table.insert(items, { idx = i, name = inst.name, lvl = inst.lvl > 0 and inst.lvl or inst.rec, exp = inst.exp, kind = inst.kind, ord = inst.ord, e = inst })
         end
+    end
+    if sel.mode == "zones" and search ~= "" then
+        local kept = {}
+        for _, it in ipairs(items) do if ZoneHasHit(it.e) then table.insert(kept, it) end end
+        items = kept
     end
     table.sort(items, function(a, b)
         if a.exp ~= b.exp then return a.exp < b.exp end
@@ -584,7 +604,7 @@ end
 local function QuestList(e)
     local out = {}
     for _, q in ipairs(e.quests) do
-        if QuestVisible(q) and not (LM_DB.hideDone and QuestState(q) == 4) and not (LM_DB.hideUnob and q.un) then table.insert(out, q) end
+        if QuestVisible(q) and not (LM_DB.hideDone and QuestState(q) == 4) and not (LM_DB.hideUnob and q.un) and (sel.mode ~= "zones" or SearchHit(q)) then table.insert(out, q) end
     end
     return out
 end
@@ -688,7 +708,7 @@ local function ChainText(q)
         local verb = (furthest == 0) and "Start with" or ((st == 1 or st == 2) and "In your quest log" or "Your next step is")
         table.insert(out, string.format("|cffffffff%d of %d done.|r %s:", doneCount, #chain, verb))
         table.insert(out, "")
-        table.insert(out, "|cffffd100" .. (info and info.t or "?") .. "|r")
+        table.insert(out, "|cffffff00" .. (info and info.t or "?") .. "|r")
         local place = StepPlace(chain[nextStep])
         if place then table.insert(out, "|cff909090" .. place .. "|r") end
     end
@@ -714,7 +734,75 @@ local function ChainText(q)
         local st = stepState(nextStep)
         if nextStep < pos then target = chain[nextStep] end   -- also when that step is in your log: then the map shows where you hand it in
     end
-    return table.concat(out, "\n"), target
+    return table.concat(out, "\n"), target, chain
+end
+
+-- Quests named in the text of a quest (its chain, prerequisite, follow-up, notes, objective) as clickable links under the text.
+local titleIds
+local function MentionedQuests(q, chainIds)
+    local found, seen = {}, { [q.id] = true }
+    local function add(id)
+        local rec = QuestRec(id)
+        if rec and not seen[id] then seen[id] = true; table.insert(found, rec) end
+    end
+    for _, id in ipairs(chainIds or {}) do add(id) end
+    local texts = {}
+    for _, t in ipairs({ q.pre, q.fol, q.note, q.aim, q.obj }) do if t and t ~= "" and t ~= "None" then table.insert(texts, t) end end
+    if #texts > 0 then
+        if not titleIds then
+            titleIds = {}
+            QuestRec(0)   -- builds recById
+            for id, rec in pairs(recById) do
+                if rec.t and #rec.t >= 8 and (not titleIds[rec.t] or id < titleIds[rec.t]) then titleIds[rec.t] = id end
+            end
+        end
+        local hits = {}
+        for title, id in pairs(titleIds) do
+            if not seen[id] then
+                for _, t in ipairs(texts) do
+                    if t:find(title, 1, true) then table.insert(hits, title); break end
+                end
+            end
+        end
+        for _, a in ipairs(hits) do   -- a title inside a longer title that was also found is not a mention of its own
+            local inner = false
+            for _, b in ipairs(hits) do if a ~= b and #b > #a and b:find(a, 1, true) then inner = true break end end
+            if not inner then add(titleIds[a]) end
+        end
+    end
+    return found
+end
+
+-- A plain text frame cannot be clicked. When a quest names other quests, the text is shown in a message frame instead, which does handle links:
+-- each quest name is a |Hlmq:<id>|h link, and clicking it opens that quest. Without links the plain text frame is used as before.
+StaticPopupDialogs["LM_WOWHEAD"] = {   -- the game cannot open a web page: the address is shown selected, ready to copy
+    text = "Copy Link",
+    button1 = CLOSE, hasEditBox = 1, editBoxWidth = 330, timeout = 0, whileDead = 1, hideOnEscape = 1,
+    OnShow = function(self, url)
+        local eb = self.editBox or _G[self:GetName() .. "EditBox"]
+        eb:SetText(url or ""); eb:HighlightText(); eb:SetFocus()
+    end,
+    EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
+    EditBoxOnEnterPressed = function(self) self:GetParent():Hide() end,
+}
+local TEXT_W = 180
+local function ShowDetailText(text, linked)
+    if linked then
+        local ok, err = pcall(function()
+            f.probe:SetWidth(TEXT_W); f.probe:SetText(text)   -- a hidden copy of the text gives the height the message frame needs
+            local h = f.probe:GetHeight()
+            f.detailLinks:Clear()
+            for line in (text .. "\n"):gmatch("(.-)\n") do f.detailLinks:AddMessage(line == "" and " " or line) end
+            f.detailLinks:SetHeight(h + 2); f.detailLinks:Show()
+            f.detailText:SetText("")
+            f.detailChild:SetHeight(h + 6)
+        end)
+        if ok then return end
+        if not sel.linkErrShown then sel.linkErrShown = true; Print("quest links failed: " .. tostring(err)) end
+    end
+    f.detailLinks:Hide()
+    f.detailText:SetText(text)   -- link marks show as plain text here
+    f.detailChild:SetHeight(f.detailText:GetHeight() + 4)
 end
 
 local function RefreshDetail(q)
@@ -733,6 +821,7 @@ local function RefreshDetail(q)
     -- When it is handed in where it is picked up, the same spot is marked, but as a hand-in.
     local function HandIn(rec)
         if not rec then return nil end
+        if rec.tu then return false end   -- handed in at somebody whose place is not known: no marker (the giver's spot would send you to the wrong NPC)
         local r = { id = rec.id, t = rec.t, icon = "Interface\\GossipFrame\\ActiveQuestIcon", handIn = true }
         if rec.tz then
             r.pz, r.px, r.py, r.cx, r.cy, r.lx, r.ly = rec.tz, rec.tx, rec.ty, rec.tcx, rec.tcy, rec.tlx, rec.tly
@@ -745,15 +834,16 @@ local function RefreshDetail(q)
         return r
     end
     if stepId and stepRec and (StateOf(stepId) == 1 or StateOf(stepId) == 2) then
-        sel.mapQuest = HandIn(stepRec) or sel.mapQuest
+        local h = HandIn(stepRec)
+        if h == false then sel.mapQuest = nil elseif h then sel.mapQuest = h end
     end
     if q and (StateOf(q.id) == 1 or StateOf(q.id) == 2) then
-        sel.mapQuest = HandIn(q) or sel.mapQuest
+        local h = HandIn(q)
+        if h == false then sel.mapQuest = nil elseif h then sel.mapQuest = h end
     end
-    ShowIf(f.mapBtn, sel.mapQuest and (sel.mapQuest.pz or sel.mapQuest.im))
+    ShowIf(f.mapBtn, Markable(sel.mapQuest))   -- no button when the place is not known
     if not q then
-        f.detailText:SetText("|cff909090Select a quest to read about it.|r")
-        f.detailChild:SetHeight(f.detailText:GetHeight() + 4)
+        ShowDetailText("|cff909090Select a quest to read about it.|r", false)
         f.detailTitle:SetText("")
         f.detailState:SetText("")
         f.rewardLabel:Hide(); Rewards(nil)
@@ -789,19 +879,45 @@ local function RefreshDetail(q)
         if q.gw then where = q.gw   -- a giver inside a dungeon: the dungeon's name (the pin is its door)
         elseif q.pz then where = string.format("%s (%.0f, %.0f)", q.pz, q.px, q.py)
         elseif q.im then where = string.format("Inside the instance (%.0f, %.0f)", q.ix, q.iy) end
+        where = where or "Location unknown"
         table.insert(lines, "|cffffd100Giver|r\n" .. starter .. (where and ("\n|cff909090" .. where .. "|r") or ""))
     elseif q.pz then table.insert(lines, string.format("|cffffd100Map|r\n%s (%.0f, %.0f)", q.pz, q.px, q.py))
     elseif q.im then table.insert(lines, string.format("|cffffd100Map|r\nInside the instance (%.0f, %.0f)", q.ix, q.iy)) end
-    add("Objective", q.aim or q.obj)
-    add("Notes", q.note)
-    local chainText = ChainText(q)
-    if chainText then add("Chain", chainText)
-    else
-        add("Prerequisite", q.pre)
-        add("Leads to", q.fol)
+    if q.tg and q.tg ~= "" then   -- every quest: who takes it in, and where. A turn-in inside a dungeon is shown as the dungeon's door.
+        local at
+        if q.tz then at = (q.tgw and (q.tgw .. " entrance: ") or "") .. string.format("%s (%.0f, %.0f)", q.tz, q.tx, q.ty)
+        elseif q.tu then at = "Location unknown"
+        else at = q.pz and string.format("%s (%.0f, %.0f)", q.pz, q.px, q.py) or (q.im and "Inside the instance") or "Location unknown" end
+        table.insert(lines, "|cffffd100Turn In|r\n" .. q.tg .. "\n|cff909090" .. at .. "|r")
     end
-    f.detailText:SetText(table.concat(lines, "\n\n"))
-    f.detailChild:SetHeight(f.detailText:GetHeight() + 4)
+    local chainText, _, chainIds = ChainText(q)
+    local mentions = MentionedQuests(q, chainIds)
+    -- a quest name in the text is blue (the chain list keeps its own state colours); a name inside a longer mentioned name is left alone
+    local function tint(body)
+        if not body or body == "" then return body end
+        for _, rec in ipairs(mentions) do
+            local inner = false
+            for _, other in ipairs(mentions) do if other ~= rec and #other.t > #rec.t and other.t:find(rec.t, 1, true) then inner = true break end end
+            if not inner then body = body:gsub((rec.t:gsub("%p", "%%%0")), function(m) return "|cffffff00|Hlmq:" .. rec.id .. "|h" .. m .. "|h|r" end) end
+        end
+        return body
+    end
+    add("Objective", tint(q.aim or q.obj))
+    add("Notes", tint(q.note))
+    if chainText then
+        for _, rec in ipairs(mentions) do   -- the steps of the chain keep their state colours; only the name becomes a link
+            local inner = false
+            for _, other in ipairs(mentions) do if other ~= rec and #other.t > #rec.t and other.t:find(rec.t, 1, true) then inner = true break end end
+            if not inner then chainText = chainText:gsub((rec.t:gsub("%p", "%%%0")), function(m) return "|Hlmq:" .. rec.id .. "|h" .. m .. "|h" end) end
+        end
+        add("Chain", chainText)
+    else
+        add("Prerequisite", tint(q.pre))
+        add("Leads to", tint(q.fol))
+    end
+    table.insert(lines, "|cffffd100Wowhead|r\n|cffffff00|Hlmwh:" .. q.id .. "|hwowhead.com/wotlk/quest=" .. q.id .. "|h|r")   -- the last section: click the address to copy it
+    local text = table.concat(lines, "\n\n")
+    ShowDetailText(text, true)
     f.detailScroll:UpdateScrollChildRect()
     ShowIf(f.rewardLabel, #q.r > 0)
     Rewards(q)
@@ -883,6 +999,7 @@ Refresh = function()
     local e = zones and LM_Zones and LM_Zones[sel.zone] or (not zones and LM_Data[sel.inst])
     if zones then f.modeZ:LockHighlight(); f.modeD:UnlockHighlight() else f.modeD:LockHighlight(); f.modeZ:UnlockHighlight() end
     ShowIf(f.tabQuests, not zones); ShowIf(f.tabLoot, not zones)
+    ShowIf(f.search, zones); ShowIf(f.searchClear, zones)
     ShowIf(f.tabMap, not zones and e and e.maps and #e.maps > 0)
     if not e then f.title:SetText(""); f.sub:SetText(""); return end
     LM_DB.lastMode = sel.mode
@@ -962,6 +1079,35 @@ local function SetMode(mode)
 end
 
 -- ------------------------------------------------------------------------------------------------ frame
+-- open a quest in the journal: its zone (or dungeon), the quest list scrolled to it, its details on the right
+local function GoToQuest(rec)
+    if not rec then return end
+    local mode, idx = "zones", nil
+    for i, z in ipairs(LM_Zones or {}) do
+        for _, qq in ipairs(z.quests) do if qq == rec then idx = i break end end
+        if idx then break end
+    end
+    if not idx then
+        mode = "dungeons"
+        for i, inst in ipairs(LM_Data or {}) do
+            for _, qq in ipairs(inst.quests or {}) do if qq == rec then idx = i break end end
+            if idx then break end
+        end
+    end
+    if not idx then return end
+    search = ""; f.search:SetText(""); f.searchHint:Show()
+    if sel.mode ~= mode then SetMode(mode) else BuildInstList() end
+    if mode == "zones" then sel.zone = idx else sel.inst = idx end
+    sel.tab = "quests"; sel.boss = 1; sel.variant = 0; sel.quest = rec
+    ResetScroll(f.questScroll); ResetScroll(f.lootScroll)
+    Refresh()
+    ScrollToSel()
+    local e = mode == "zones" and LM_Zones[idx] or LM_Data[idx]
+    for n, qq in ipairs(QuestList(e)) do
+        if qq == rec then _G["LMQuestScrollScrollBar"]:SetValue(math.max(0, n - 4) * QROWH) break end
+    end
+end
+
 local function MakePanel(parent, x, y, w, h)
     local p = CreateFrame("Frame", nil, parent)
     Size(p, w, h); p:SetPoint("TOPLEFT", x, y)
@@ -1080,6 +1226,34 @@ local function Build()
     f.tabLoot = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabLoot, 98, 24); f.tabLoot:SetPoint("TOPRIGHT", -108, -6); f.tabLoot:SetText("Rewards")
     f.tabQuests = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabQuests, 98, 24); f.tabQuests:SetPoint("TOPRIGHT", -210, -6); f.tabQuests:SetText("Quests")
     f.tabMap = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabMap, 98, 24); f.tabMap:SetPoint("TOPRIGHT", -6, -6); f.tabMap:SetText("Map")
+    -- search box (Zones tab only), top right of the main panel
+    f.search = CreateFrame("EditBox", "LMSearchBox", mp, "InputBoxTemplate")
+    Size(f.search, 215, 22); f.search:SetPoint("TOPRIGHT", -8, -7); f.search:SetTextInsets(0, 22, 0, 0);   -- the details column below spans 314 to 534; the box border sticks out 5 on the left
+    f.search:SetAutoFocus(false); f.search:SetMaxLetters(40)
+    f.searchHint = f.search:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall"); f.searchHint:SetPoint("LEFT", 2, 0); f.searchHint:SetText("Search quests...")
+    f.search:SetScript("OnEditFocusGained", function() f.searchHint:Hide() end)
+    f.search:SetScript("OnEditFocusLost", function(self) ShowIf(f.searchHint, self:GetText() == "") end)
+    f.search:SetScript("OnEscapePressed", function(self) if self:GetText() ~= "" then self:SetText("") end; self:ClearFocus() end)
+    f.search:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    f.searchClear = CreateFrame("Button", nil, mp, "UIPanelCloseButton")   -- the X next to the box: empties it
+    Size(f.searchClear, 22, 22); f.searchClear:SetFrameLevel(f.search:GetFrameLevel() + 2); f.searchClear:SetPoint("RIGHT", f.search, "RIGHT", 1, 0)   -- inside the box, at its right end
+    f.searchClear:SetScript("OnClick", function() f.search:SetText(""); f.search:ClearFocus() end)
+    f.search:SetScript("OnTextChanged", function(self)
+        local t = (self:GetText() or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if t == search then return end
+        search = t
+        if sel.mode ~= "zones" then return end
+        BuildInstList()
+        local keep = false
+        for _, d in ipairs(instList) do if d.idx == sel.zone then keep = true break end end
+        if not keep then
+            for _, d in ipairs(instList) do if d.idx then sel.zone = d.idx break end end   -- the first zone that has a match
+        end
+        sel.quest = nil
+        ResetScroll(f.instScroll); ResetScroll(f.questScroll)
+        Refresh()
+        ScrollToSel()
+    end)
     f.tabMap:SetScript("OnClick", function() sel.tab = "map"; Refresh() end)
     f.tabLoot:SetScript("OnClick", function() sel.tab = "loot"; Refresh() end)
     f.tabQuests:SetScript("OnClick", function() sel.tab = "quests"; RequestCompleted(); ScanQuestLog(); Refresh() end)
@@ -1195,6 +1369,24 @@ local function Build()
     f.detailChild = CreateFrame("Frame", nil, f.detailScroll); Size(f.detailChild, 186, 10)
     f.detailScroll:SetScrollChild(f.detailChild)
     f.detailText = f.detailChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall"); f.detailText:SetPoint("TOPLEFT", 0, 0); f.detailText:SetWidth(180); f.detailText:SetJustifyH("LEFT"); f.detailText:SetJustifyV("TOP")
+    f.probe = f.detailChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall"); f.probe:SetPoint("TOPLEFT", f.detailChild, "TOPLEFT", 0, 900); f.probe:SetJustifyH("LEFT"); f.probe:SetAlpha(0)   -- measures text, never seen
+    f.detailLinks = CreateFrame("ScrollingMessageFrame", nil, f.detailChild)   -- shows the text when it holds quest links
+    f.detailLinks:SetPoint("TOPLEFT", 0, 0); Size(f.detailLinks, 180, 20)
+    f.detailLinks:SetFontObject(GameFontHighlightSmall); f.detailLinks:SetJustifyH("LEFT"); f.detailLinks:SetFading(false); f.detailLinks:SetMaxLines(300)
+    f.detailLinks:SetHyperlinksEnabled(true); f.detailLinks:EnableMouse(true)
+    f.detailLinks:SetScript("OnHyperlinkClick", function(self, link)
+        local id = link and link:match("^lmq:(%d+)")
+        if id then GoToQuest(QuestRec(tonumber(id))); return end
+        local wh = link and link:match("^lmwh:(%d+)")
+        if wh then StaticPopup_Show("LM_WOWHEAD", nil, nil, "https://www.wowhead.com/wotlk/quest=" .. wh) end
+    end)
+    f.detailLinks:SetScript("OnHyperlinkEnter", function(self, link, text)
+        GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+        GameTooltip:AddLine(link and link:find("^lmwh:") and "Click to copy the Wowhead address" or "Click to open this quest")
+        GameTooltip:Show()
+    end)
+    f.detailLinks:SetScript("OnHyperlinkLeave", function() GameTooltip:Hide() end)
+    f.detailLinks:Hide()
     MakeLine(f.detailPanel, 6, -344, 208)
     f.rewardLabel = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); f.rewardLabel:SetPoint("TOPLEFT", 10, -350); f.rewardLabel:SetText("Rewards"); f.rewardLabel:SetTextColor(GOLD[1], GOLD[2], GOLD[3])
     f.rewardBtns = {}

@@ -191,7 +191,7 @@ SEASON_DATES = {
     "Pilgrim's Bounty": (11, "The week of US Thanksgiving (about Nov 22 - 28)"),
     "Winter Veil": (12, "Dec 15 - Jan 2"),
 }
-SKIP_QUESTS = set()   # quests Lore Master does not list at all (the Sun's Reach progression event)
+SKIP_QUESTS = {550, 7863, 7864, 7865, 7866, 7867, 7868, 8260, 8261, 8262, 8263, 8264, 8265}   # quests Lore Master does not list at all: the Sun's Reach progression event (added below) and 550 "Battle of Hillsbrad" (deprecated in `disables`, replaced by 14351)
 # the nine "Welcome!" quests started by a Gift Voucher item: the core (Player.cpp, "Collector's Edition starter gift voucher") hands the voucher out only at character creation to accounts with the Collector's Edition flag, nothing else gives it: not obtainable in normal play, so not listed
 COLLECTORS_VOUCHER_QUESTS = {5805, 5841, 5842, 5843, 5844, 5847, 8547, 9278, 12781}
 SEASON_ZONES = {}   # filled by season_quests(): synthetic zone id (-1000 and below) -> event name
@@ -1187,9 +1187,21 @@ def write_zones():
     for r_ in q_rows:   # a quest's PrevQuestID is its parent too (Gerenzo's Orders 1092 comes after 1090)
         if int(r_[8]) > 0:
             parents[int(r_[0])].add(int(r_[8]))
+    _anc = {}
+    def ancestors(q_):
+        if q_ not in _anc:
+            seen, todo = set(), list(parents.get(q_, ()))
+            while todo:
+                x_ = todo.pop()
+                if x_ not in seen and x_ != q_:
+                    seen.add(x_)
+                    todo.extend(parents.get(x_, ()))
+            _anc[q_] = seen
+        return _anc[q_]
     def related(a_, b_):
-        # one is a step in front of the other: two quests with the same title in one zone are then a CHAIN (get the ore, deliver the ore), not two versions
-        return b_ in parents.get(a_, ()) or a_ in parents.get(b_, ())
+        # one is a step in front of the other, however many steps apart (Captain Sanders' Hidden Treasure 136 -> 138 -> 139 -> 140): two quests with the same
+        # title in one zone are then a CHAIN (get the ore, deliver the ore), not two versions
+        return b_ in ancestors(a_) or a_ in ancestors(b_)
     obtainable, changed = set(roots), True
     while changed:
         changed = False
@@ -1204,6 +1216,13 @@ def write_zones():
     for r_ in q_rows:
         if int(r_[0]) in excl_group:
             xg_titles[excl_group[int(r_[0])]].add(r_[1].strip().lower())
+    # the same quest kept once per giver / city (The Ashenvale Hunt 235 Orgrimmar, 742 Thunder Bluff, 6382 Barrens): same title AND the same positive
+    # ExclusiveGroup, so doing one shuts the others out. They are alternatives of each other even though they are filed under different zones.
+    # (A group whose titles differ is a real choice, e.g. a profession specialty, and is left alone.)
+    xg_same = defaultdict(list)
+    for r_ in q_rows:
+        if int(r_[0]) in excl_group:
+            xg_same[(re.sub(r'\s*\.\.\.$', '', r_[1].strip()).lower(), excl_group[int(r_[0])])].append(int(r_[0]))
     byzone = defaultdict(list)
     for r in q_rows:
         if int(r[0]) in SKIP_QUESTS or int(r[0]) in COLLECTORS_VOUCHER_QUESTS:
@@ -1228,7 +1247,7 @@ def write_zones():
         prev, nxt = int(r[8]), int(r[9])
         rewards = [int(x) for x in r[11:21] if int(x)]
         byzone[zone].append("{id=%d,t=%s,l=%d,a=%d,rm=%d,cm=%d,f=%d,alt={%s}%s%s,g=%s,pre=%s,fol=%s,obj=%s,r={%s}}" % (
-            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else [])) if a != qid and not related(qid, a)), ((",sk=%d" % zone_skill[qid]) if qid in zone_skill else "") + (",xg=%d" % excl_group[qid] if zone in TRADE_SORTS and qid in excl_group and len(xg_titles[excl_group[qid]]) > 1 else ""), (lambda w_: w_ + turn_in(qid, zone, w_, starters.get(qid, [])))(where_xy(qid, zone)), lua(QUEST_BY_HAND.get(qid, {}).get("g") or where(qid, zone)),
+            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else []) + (xg_same.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), excl_group[qid]), []) if qid in excl_group else [])) if a != qid and not related(qid, a)), ((",sk=%d" % zone_skill[qid]) if qid in zone_skill else "") + (",xg=%d" % excl_group[qid] if zone in TRADE_SORTS and qid in excl_group and len(xg_titles[excl_group[qid]]) > 1 else ""), (lambda w_: w_ + turn_in(qid, zone, w_, starters.get(qid, [])))(where_xy(qid, zone)), lua(QUEST_BY_HAND.get(qid, {}).get("g") or where(qid, zone)),
             lua(title.get(prev, "") if prev > 0 else ""), lua(title.get(nxt, "") if nxt > 0 else ""), lua(QUEST_BY_HAND.get(qid, {}).get("obj") or objectives(r[0], r[21] if len(r) > 21 else "")), ",".join(str(x) for x in rewards)))
         if qid in item_start and not starters.get(qid) and "note" not in QUEST_BY_HAND.get(qid, {}) and zone not in SEASON_ZONES:   # an item starts it: say so, say where it comes from and what the marker shows
             _src = [cr_name.get(e_, "") for k_, e_ in item_src.get(qid, []) if k_ == "c"] + [go_name.get(e_, "") for k_, e_ in item_src.get(qid, []) if k_ == "g"]

@@ -347,7 +347,7 @@ local function EnsureClearBtn()
     if clearBtn then return end
     clearBtn = CreateFrame("Button", nil, WorldMapButton, "UIPanelButtonTemplate")
     Size(clearBtn, 150, 22); clearBtn:SetFrameLevel(WorldMapButton:GetFrameLevel() + 25)
-    clearBtn:SetPoint("TOPRIGHT", WorldMapDetailFrame, "TOPRIGHT", -8, -8); clearBtn:SetText("Clear Journal Markers")
+    clearBtn:SetPoint("TOPRIGHT", WorldMapDetailFrame, "TOPRIGHT", -8, -8); clearBtn:SetText("Clear Lore Markers")
     clearBtn:SetScript("OnClick", ClearPins)
 end
 
@@ -379,6 +379,30 @@ end
 -- can this place be marked on a zone map? (a zone position, or a giver inside an instance whose door is known)
 local function Markable(r)
     return r and (r.pz or (r.im and InstDoor(r.im))) and true or false
+end
+
+-- the map (continent, zone index) of a zone name, or nil
+local function ZoneMapIndex(name)
+    for c = 1, 4 do
+        for i, n in ipairs({ GetMapZones(c) }) do
+            if n == name then return c, i end
+        end
+    end
+end
+
+-- adds a quest's pickup place to the markers (no map change, no message); a giver inside an instance is marked at the instance's door. -> continent, zone or nil
+local function MarkTarget(q)
+    if q.im and not q.pz then
+        local door = InstDoor(q.im)
+        if not door then return nil end
+        q = setmetatable({ pz = door.pz, px = door.px, py = door.py, cx = door.cx, cy = door.cy, lx = door.lx, ly = door.ly }, { __index = q })
+    end
+    if not q.pz or not q.px then return nil end
+    local c, z = ZoneMapIndex(q.pz)
+    if not c then return nil end
+    for k, t in ipairs(targets) do if t.id == q.id then table.remove(targets, k) break end end
+    table.insert(targets, { id = q.id, c = c, z = z, x = q.px, y = q.py, cx = q.cx, cy = q.cy, lx = q.lx, ly = q.ly, title = q.t, icon = q.icon, im = q.im, il = q.il, ix = q.ix, iy = q.iy })
+    return c, z
 end
 
 local function ShowOnMap(q, journal)
@@ -609,6 +633,28 @@ local function QuestList(e)
     return out
 end
 
+-- "Mark All" (Zones tab): every quest of the zone list that is still to pick up (not done, not in your log, not unobtainable; the search and the hide
+-- switches apply) gets a marker at its giver, then the map opens on the zone. Right-click a marker or "Clear Lore Markers" removes them.
+local function MarkAll(e, journal)
+    local n, c0, z0 = 0, nil, nil
+    for _, q in ipairs(QuestList(e)) do
+        local st = QuestState(q)
+        if st ~= 4 and st ~= 1 and st ~= 2 and not q.un then
+            local c, z = MarkTarget(q)
+            if c then n = n + 1; c0, z0 = c0 or c, z0 or z end
+        end
+    end
+    if n == 0 then Print("nothing to mark here: no quest left to pick up with a known place."); return end
+    local zc, zz = ZoneMapIndex(e.name)   -- open on the zone itself when it has a map, else on the first marked place
+    if zc then c0, z0 = zc, zz end
+    EnsureClearBtn()
+    if journal then journal:Hide() end
+    ShowUIPanel(WorldMapFrame)
+    if c0 then SetMapZoom(c0, z0) end
+    UpdatePins()
+    Print(string.format("marked %d quests in %s. Right-click a marker or use /lm clear to remove.", n, e.name))
+end
+
 local function Rewards(q)
     for i = 1, 8 do
         local b = f.rewardBtns[i]
@@ -657,7 +703,8 @@ local function StepPlace(id)
     return nil
 end
 
-local function ChainText(q)
+-- the steps of q's chain that are yours (see below), or nil when q is in no chain of two or more
+local function BuildChain(q)
     local idx = LM_ChainOf and (LM_ChainOf[q.id] or (q.alt and (function() for _, a in ipairs(q.alt) do if LM_ChainOf[a] then return LM_ChainOf[a] end end end)()))
     local all = idx and LM_Chains[idx]
     if not all or #all < 2 then return nil end
@@ -683,6 +730,25 @@ local function ChainText(q)
         if pick then table.insert(chain, pick) end
     end
     if #chain < 2 then return nil end
+    return chain, isThis
+end
+
+-- "2/3" for a quest that is a step of a chain, else nil
+local function PartText(q)
+    local chain, isThis = BuildChain(q)
+    if not chain then return nil end
+    for i, id in ipairs(chain) do   -- the quest's own step first: steps with the same title are listed as its "alt", so isThis() alone would find the first of them
+        if id == q.id then return string.format("%d/%d", i, #chain) end
+    end
+    for i, id in ipairs(chain) do   -- a quest that stands for another race's / faction's version of a step
+        if isThis(id) then return string.format("%d/%d", i, #chain) end
+    end
+    return nil
+end
+
+local function ChainText(q)
+    local chain, isThis = BuildChain(q)
+    if not chain then return nil end
     -- how far you are: the furthest step that is done or in your log. The steps before it must be behind you (you cannot reach a step without them), even
     -- if the game no longer lists them (a quest from an older version, or the other way round into the chain).
     local furthest, furthestState = 0, 0
@@ -849,7 +915,7 @@ local function RefreshDetail(q)
         f.rewardLabel:Hide(); Rewards(nil)
         return
     end
-    f.detailTitle:SetText(q.t)
+    do local part = PartText(q); f.detailTitle:SetText(q.t .. (part and ("  |cff909090" .. part .. "|r") or "")) end
     local st = QuestState(q)
     if q.un then f.detailState:SetText("|cffff8000Unobtainable|r" .. (st ~= 0 and ("  -  " .. STATE_TEXT[st]) or ""))
     else f.detailState:SetText(STATE_TEXT[st]) end
@@ -932,7 +998,7 @@ local function RefreshQuests(inst)
             row:Show(); row.q = q
             local state = QuestState(q)
             local c = GetQuestDifficultyColor and GetQuestDifficultyColor(q.l > 0 and q.l or q.a) or { r = 1, g = 1, b = 1 }
-            row.text:SetText(q.t .. (q.un and "  |cffff8000Unobtainable|r" or ""))
+            row.text:SetText(q.t .. (function() local part = PartText(q); return part and ("  |cff909090" .. part .. "|r") or "" end)() .. (q.un and "  |cffff8000Unobtainable|r" or ""))
             if state == 4 then row.text:SetTextColor(0.45, 0.8, 0.45)
             elseif state == 1 or state == 2 then row.text:SetTextColor(1, 0.82, 0)   -- in your quest log
             elseif state == 3 then row.text:SetTextColor(1, 0.25, 0.25)
@@ -999,7 +1065,7 @@ Refresh = function()
     local e = zones and LM_Zones and LM_Zones[sel.zone] or (not zones and LM_Data[sel.inst])
     if zones then f.modeZ:LockHighlight(); f.modeD:UnlockHighlight() else f.modeD:LockHighlight(); f.modeZ:UnlockHighlight() end
     ShowIf(f.tabQuests, not zones); ShowIf(f.tabLoot, not zones)
-    ShowIf(f.search, zones); ShowIf(f.searchClear, zones)
+    ShowIf(f.search, zones); ShowIf(f.searchClear, zones); ShowIf(f.markAll, zones)
     ShowIf(f.tabMap, not zones and e and e.maps and #e.maps > 0)
     if not e then f.title:SetText(""); f.sub:SetText(""); return end
     LM_DB.lastMode = sel.mode
@@ -1305,6 +1371,12 @@ local function Build()
     -- quest list panel + detail panel
     f.questPanel = MakePanel(mp, 8, -62, 300, 432)
     local ql = f.questPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); ql:SetPoint("TOPLEFT", 10, -8); ql:SetText("Quests"); ql:SetTextColor(GOLD[1], GOLD[2], GOLD[3])
+    f.markAll = CreateFrame("Button", nil, f.questPanel, "UIPanelButtonTemplate")   -- small, next to the "Quests" header (Zones tab only): marks every quest of the zone still to pick up on the map
+    Size(f.markAll, 62, 16); f.markAll:SetPoint("TOPRIGHT", f.questPanel, "TOPRIGHT", -8, -5); f.markAll:SetText("Map")
+    f.markAll:SetNormalFontObject(GameFontNormalSmall); f.markAll:SetHighlightFontObject(GameFontHighlightSmall)
+    f.markAll:SetScript("OnClick", function() local e = LM_Zones and LM_Zones[sel.zone]; if e then MarkAll(e, f) end end)
+    f.markAll:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:AddLine("Mark all on map"); GameTooltip:AddLine("Marks every quest of this zone that you can still pick up on the map (the search and hide switches apply).", 0.8, 0.8, 0.8, true); GameTooltip:Show() end)
+    f.markAll:SetScript("OnLeave", function() GameTooltip:Hide() end)
     MakeLine(f.questPanel, 6, -26, 288)
     f.questScroll = CreateFrame("ScrollFrame", "LMQuestScroll", f.questPanel, "FauxScrollFrameTemplate")
     f.questScroll:SetPoint("TOPLEFT", 6, -30); Size(f.questScroll, 266, QUEST_ROWS * QROWH)
@@ -1354,11 +1426,10 @@ local function Build()
     f.mapPanel:Hide()
 
     f.detailPanel = MakePanel(mp, 314, -62, 220, 432)
-    f.detailTitle = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormal"); f.detailTitle:SetPoint("TOPLEFT", 10, -8); f.detailTitle:SetWidth(166); f.detailTitle:SetJustifyH("LEFT")
-    f.mapBtn = CreateFrame("Button", nil, f.detailPanel)   -- a map icon in the top right corner
-    Size(f.mapBtn, 28, 28); f.mapBtn:SetPoint("TOPRIGHT", -8, -6)
-    f.mapBtn.icon = f.mapBtn:CreateTexture(nil, "ARTWORK"); f.mapBtn.icon:SetAllPoints(); f.mapBtn.icon:SetTexture("Interface\\Icons\\INV_Misc_Map_01")
-    f.mapBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+    f.detailTitle = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormal"); f.detailTitle:SetPoint("TOPLEFT", 10, -8); f.detailTitle:SetWidth(136); f.detailTitle:SetJustifyH("LEFT")
+    f.mapBtn = CreateFrame("Button", nil, f.detailPanel, "UIPanelButtonTemplate")   -- "Map", top right corner: the same small button, on the same row, as the one in the quest list
+    Size(f.mapBtn, 62, 16); f.mapBtn:SetPoint("TOPRIGHT", -8, -5); f.mapBtn:SetText("Map")
+    f.mapBtn:SetNormalFontObject(GameFontNormalSmall); f.mapBtn:SetHighlightFontObject(GameFontHighlightSmall)
     f.mapBtn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Show on map"); if sel.mapQuest and sel.mapQuest.handIn then GameTooltip:AddLine("You have this quest: marks where you hand it in.", 1, 1, 1, true) elseif sel.mapQuest and sel.quest and sel.mapQuest ~= sel.quest then GameTooltip:AddLine("This quest is part of a chain you have not reached yet: marks where the next step (" .. sel.mapQuest.t .. ") starts.", 1, 1, 1, true) else GameTooltip:AddLine("Marks where this quest starts on the world map.", 1, 1, 1, 1) end; GameTooltip:Show() end)
     f.mapBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     f.mapBtn:SetScript("OnClick", function() ShowOnMap(sel.mapQuest or sel.quest, f) end)

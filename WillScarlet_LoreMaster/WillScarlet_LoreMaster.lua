@@ -83,39 +83,10 @@ local function QuestState0(q)
     return anyDone and 4 or 0
 end
 
--- a step of a chain you never did, but a LATER step is done or in your quest log, counts as done (the later quest can often be picked up on its own: A Threat in
--- Feralas only sends you to Rok Orhan, who gives The Ogres of Feralas himself)
+-- A quest counts as done ONLY if the game says you finished it (or its other-faction version). A later step of the chain being done proves nothing: quests can be
+-- picked up without the ones before them (Return to Krog is done on characters that never did Questioning Reethe).
 local function QuestState(q)
-    local st = QuestState0(q)
-    if st ~= 0 or not q.id or not LM_ChainOf then return st end
-    local idx = LM_ChainOf[q.id]
-    if not idx and q.alt then for _, a in ipairs(q.alt) do idx = idx or LM_ChainOf[a] end end
-    local chain = idx and LM_Chains[idx]
-    if not chain then return st end
-    local mine
-    for i, step in ipairs(chain) do
-        local hit = false
-        if type(step) == "table" then
-            for _, id in ipairs(step) do if id == q.id then hit = true end end
-        else hit = (step == q.id) end
-        if not hit and q.alt then
-            for _, a in ipairs(q.alt) do
-                if type(step) == "table" then for _, id in ipairs(step) do if id == a then hit = true end end
-                elseif step == a then hit = true end
-            end
-        end
-        if hit then mine = i break end
-    end
-    if not mine then return st end
-    for i = mine + 1, #chain do
-        local step = chain[i]
-        if type(step) == "table" then
-            for _, id in ipairs(step) do local s2 = StateOf(id); if s2 == 1 or s2 == 2 or s2 == 4 then return 4 end end
-        else
-            local s2 = StateOf(step); if s2 == 1 or s2 == 2 or s2 == 4 then return 4 end
-        end
-    end
-    return st
+    return QuestState0(q)
 end
 
 local RACE_BIT = { Human = 1, Orc = 2, Dwarf = 4, NightElf = 8, Scourge = 16, Tauren = 32, Gnome = 64, Troll = 128, Goblin = 256, BloodElf = 512, Draenei = 1024 }
@@ -167,8 +138,8 @@ local function ReqLevel(q)
     return a
 end
 
--- profession specialties: the quests of a choice (Dragonscale / Tribal / Elemental, Armorsmith / Weaponsmith, ...) exclude each other, and so does everything that
--- follows one of them. Once you took one, the others (and what comes after them) are hidden.
+-- choices: the quests of a choice (profession specialties Dragonscale / Tribal / Elemental, Armorsmith / Weaponsmith; the Anachronos paths; Get the Gnomes / Goblins
+-- Drunk ...) exclude each other, and so does everything that follows one of them. Once you took one, the others (and what comes after them) are hidden.
 local QuestRec   -- defined further down
 local xgMembers
 local function SpecialtyTaken(q)
@@ -196,15 +167,21 @@ local function OtherSpecialty(q)
     if SpecialtyTaken(q) then return true end
     local idx = LM_ChainOf and LM_ChainOf[q.id]
     local chain = idx and LM_Chains[idx]
-    if chain and q.sk then   -- a follow-up of a specialty you did not take
+    if chain then   -- a follow-up of a choice you did not take (a specialty, a path)
         for _, step in ipairs(chain) do
             local ids = type(step) == "table" and step or { step }
-            local this = false
-            for _, id in ipairs(ids) do if id == q.id then this = true end end
-            if this then break end
+            local this, mine = false, false
             for _, id in ipairs(ids) do
-                local rec = QuestRec(id)
-                if rec and rec.xg and SpecialtyTaken(rec) and StateOf(id) ~= 4 then return true end
+                if id == q.id then this = true end
+                local st2 = StateOf(id)
+                if st2 == 4 or st2 == 1 or st2 == 2 then mine = true end
+            end
+            if this then break end
+            if not mine then   -- a step you did (or hold) in ANY version is yours: Get the Gnomes / Goblins Drunk both lead to Report Back to Fizzlebub
+                for _, id in ipairs(ids) do
+                    local rec = QuestRec(id)
+                    if rec and rec.xg and SpecialtyTaken(rec) then return true end
+                end
             end
         end
     end
@@ -460,7 +437,7 @@ end
 
 -- the left list: dungeons / raids or zones, grouped by expansion (a divider line names each group), by level inside a group.
 -- A zone that is mostly the other faction's (you can do 3 quests or fewer there, 8 or more are not for you) is left out unless you have progress there.
-local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King", [4] = "Seasons", [5] = "Professions", [6] = "Class" }
+local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King", [3.5] = "Battlegrounds", [4] = "Seasons", [5] = "Professions", [6] = "Class" }
 local ZONE_EXP = { [0] = 1, [1] = 1, [530] = 2, [571] = 3 }   -- by the map a zone is on
 
 local function BuildInstList()
@@ -494,6 +471,10 @@ local function BuildInstList()
                 if not myClass then local _, c = UnitClass("player"); local _, r = UnitRace("player"); myRace, myClass = RACE_BIT[r] or 0, CLASS_BIT[c] or 0 end
                 if total > 0 and bit.band(z.class, myClass) ~= 0 then
                     table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 6, kind = 1, ord = 0, e = z })
+                end
+            elseif z.bg then   -- a battleground: always listed, in the order the battlegrounds opened, between the expansions and the seasons
+                if total > 0 then
+                    table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 3.5, kind = 1, ord = z.so or 99, e = z })
                 end
             elseif z.season then   -- a holiday / event: always listed
                 if total > 0 then
@@ -714,7 +695,7 @@ local function BuildChain(q)
         return false
     end
     -- only the steps that are yours: a chain can hold both factions' versions, or a step for another class
-    local chain = {}
+    local chain, groups = {}, {}   -- groups[i] = every version of step i (other faction's, or the other half of an either / or): the step is done when ANY of them is
     local function visible(id)
         local info = LM_ChainInfo[id] or {}
         return QuestVisible({ rm = info.rm or 0, cm = info.cm or 0, f = 0, a = 0 })
@@ -727,10 +708,13 @@ local function BuildChain(q)
         elseif isThis(step) or visible(step) then
             pick = step
         end
-        if pick then table.insert(chain, pick) end
+        if pick then
+            table.insert(chain, pick)
+            table.insert(groups, type(step) == "table" and step or { step })
+        end
     end
     if #chain < 2 then return nil end
-    return chain, isThis
+    return chain, isThis, groups
 end
 
 -- "2/3" for a quest that is a step of a chain, else nil
@@ -747,19 +731,47 @@ local function PartText(q)
 end
 
 local function ChainText(q)
-    local chain, isThis = BuildChain(q)
+    local chain, isThis, groups = BuildChain(q)
     if not chain then return nil end
-    -- how far you are: the furthest step that is done or in your log. The steps before it must be behind you (you cannot reach a step without them), even
-    -- if the game no longer lists them (a quest from an older version, or the other way round into the chain).
+    -- a step with several versions (Get the Gnomes Drunk / Get the Goblins Drunk: you do one of them) is done when you finished ANY of them; else the best state of them
+    local function stepStateOf(i)
+        local best = StateOf(chain[i])
+        if best == 4 then return 4 end
+        for _, id in ipairs(groups[i]) do
+            local st = StateOf(id)
+            if st == 4 then return 4 end
+            if st > best then best = st end
+        end
+        return best
+    end
+    -- how far you are: the furthest step that is done or in your log (only used for the "Start with / next step" wording; steps before it are NOT counted as done)
     local furthest, furthestState = 0, 0
-    for i, id in ipairs(chain) do
-        local st = StateOf(id)
+    for i = 1, #chain do
+        local st = stepStateOf(i)
         if st == 4 or st == 1 or st == 2 then furthest, furthestState = i, st end
     end
     local function stepState(i)
-        local st = StateOf(chain[i])
-        if st ~= 4 and i < furthest then return 4 end
-        return st
+        return stepStateOf(i)   -- exactly what the game says: a step is done only if you finished it (or the other version of it)
+    end
+    -- the name of a step: the version you did (or hold); a step you have not done lists the versions that are yours ("Get the Gnomes Drunk or Get the Goblins Drunk")
+    local function stepTitle(i)
+        local best, bestSt = nil, 0
+        for _, id in ipairs(groups[i]) do
+            local st = StateOf(id)
+            if st == 4 or ((st == 1 or st == 2) and bestSt ~= 4) then
+                if st > bestSt or not best then best, bestSt = id, st end
+            end
+        end
+        if best then return (LM_ChainInfo[best] or {}).t or "?" end
+        local names, seen = {}, {}
+        for _, id in ipairs(groups[i]) do
+            local info = LM_ChainInfo[id] or {}
+            if info.t and not seen[info.t] and (id == chain[i] or QuestVisible({ rm = info.rm or 0, cm = info.cm or 0, f = 0, a = 0 })) then
+                seen[info.t] = true; table.insert(names, info.t)
+            end
+        end
+        if #names == 0 then return (LM_ChainInfo[chain[i]] or {}).t or "?" end
+        return table.concat(names, " or ")
     end
     local doneCount, nextStep = 0, nil
     for i = 1, #chain do
@@ -774,7 +786,7 @@ local function ChainText(q)
         local verb = (furthest == 0) and "Start with" or ((st == 1 or st == 2) and "In your quest log" or "Your next step is")
         table.insert(out, string.format("|cffffffff%d of %d done.|r %s:", doneCount, #chain, verb))
         table.insert(out, "")
-        table.insert(out, "|cffffff00" .. (info and info.t or "?") .. "|r")
+        table.insert(out, "|cffffff00" .. stepTitle(nextStep) .. "|r")
         local place = StepPlace(chain[nextStep])
         if place then table.insert(out, "|cff909090" .. place .. "|r") end
     end
@@ -785,7 +797,7 @@ local function ChainText(q)
         if st == 4 then mark, color = CHECK .. "  ", "ff70c870"
         elseif st == 1 or st == 2 then mark, color = ACTIVE .. "  ", "ffffd100"
         elseif st == 3 then color = "ffff4040" end
-        local label = i == nextStep and "|cffffffff" .. (info.t or "?") .. "|r" or (info.t or "?")
+        local label = i == nextStep and "|cffffffff" .. stepTitle(i) .. "|r" or stepTitle(i)
         table.insert(out, string.format("%s|c%s%d. %s|r", mark, color, i, label))
     end
     if nextStep then
@@ -841,12 +853,17 @@ end
 
 -- A plain text frame cannot be clicked. When a quest names other quests, the text is shown in a message frame instead, which does handle links:
 -- each quest name is a |Hlmq:<id>|h link, and clicking it opens that quest. Without links the plain text frame is used as before.
-StaticPopupDialogs["LM_WOWHEAD"] = {   -- the game cannot open a web page: the address is shown selected, ready to copy
-    text = "Copy Link",
-    button1 = CLOSE, hasEditBox = 1, editBoxWidth = 330, timeout = 0, whileDead = 1, hideOnEscape = 1,
+StaticPopupDialogs["LM_WOWHEAD"] = {   -- the game cannot open a web page: the address is shown selected, ready to copy (Ctrl+C)
+    text = "Copy Link (Ctrl+C):\n\n|cffffff00%s|r",   -- the whole address is also written out here: the edit box alone can show only part of it
+    button1 = CLOSE, hasEditBox = 1, editBoxWidth = 270, timeout = 0, whileDead = 1, hideOnEscape = 1,
     OnShow = function(self, url)
         local eb = self.editBox or _G[self:GetName() .. "EditBox"]
-        eb:SetText(url or ""); eb:HighlightText(); eb:SetFocus()
+        eb:SetWidth(270)   -- inside the 320 wide dialog (a wider box stuck out of it); the whole address is also written in the text above
+        eb:SetMaxLetters(0)   -- the default box takes 32 letters and cut the address after ".../wotlk/qu"
+        eb:SetText(url or "")
+        eb:SetCursorPosition(0)   -- show the START of the address, not the end
+        eb:HighlightText()
+        eb:SetFocus()
     end,
     EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
     EditBoxOnEnterPressed = function(self) self:GetParent():Hide() end,
@@ -1076,6 +1093,7 @@ Refresh = function()
         f.sub:SetText(e.class and string.format("Class quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or e.trade and string.format("Profession quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or e.season and string.format("%s   |cff909090%d quests left of %d for you|r", e.dt or "Seasonal Event", total - done, total)
+            or e.bg and string.format("Battleground quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or string.format("Around level %d   |cff909090%d quests left of %d for you|r", e.lvl, total - done, total))
     else
         f.sub:SetText(string.format("%s, level %d   |cff909090%d bosses, %d quests%s|r", EXP_NAMES[e.exp], e.lvl, #e.bosses, total, total > 0 and string.format(" (%d done)", done) or ""))
@@ -1449,7 +1467,7 @@ local function Build()
         local id = link and link:match("^lmq:(%d+)")
         if id then GoToQuest(QuestRec(tonumber(id))); return end
         local wh = link and link:match("^lmwh:(%d+)")
-        if wh then StaticPopup_Show("LM_WOWHEAD", nil, nil, "https://www.wowhead.com/wotlk/quest=" .. wh) end
+        if wh then StaticPopup_Show("LM_WOWHEAD", "https://www.wowhead.com/wotlk/quest=" .. wh, nil, "https://www.wowhead.com/wotlk/quest=" .. wh) end
     end)
     f.detailLinks:SetScript("OnHyperlinkEnter", function(self, link, text)
         GameTooltip:SetOwner(self, "ANCHOR_CURSOR")

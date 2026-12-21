@@ -127,7 +127,7 @@ def dead_quests():
     for k in (1, 2, 3):
         roots |= ints("SELECT EffectMiscValue_%d FROM spell_dbc WHERE Effect_%d = 150 AND EffectMiscValue_%d > 0" % (k, k, k))
     parents = defaultdict(set)
-    for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0"):
+    for q_, p_ in prev_pairs():
         parents[int(q_)].add(int(p_))
     for q_, n_ in sql("SELECT ID, NextQuestID FROM quest_template_addon WHERE NextQuestID > 0"):
         parents[int(n_)].add(int(q_))
@@ -174,6 +174,10 @@ CLASS_SORTS = {-61: ("Warlock", 256), -81: ("Warrior", 1), -82: ("Shaman", 64), 
                -261: ("Hunter", 4), -262: ("Priest", 16), -263: ("Druid", 1024), -372: ("Death Knight", 32)}
 # seasonal / event quests: listed under "Seasons", one entry per event, for every character. Quest sorts that hold holiday quests (QuestSort.dbc), and the
 # event a quest belongs to comes from game_event_seasonal_questrelation / game_event_creature_quest / game_event_gameobject_quest
+# battleground quests (QuestSortID is the battleground's own zone id): listed under "Battlegrounds", one entry per battleground, for every character; the number
+# is the order they are listed in (the order the battlegrounds opened)
+BG_SORTS = {2597: ("Alterac Valley", 1), 3277: ("Warsong Gulch", 2), 3358: ("Arathi Basin", 3), 3820: ("Eye of the Storm", 4), 4384: ("Strand of the Ancients", 5),
+            4710: ("Isle of Conquest", 6), 4197: ("Wintergrasp", 7)}
 SEASON_SORTS = {-22: "", -41: "Day of the Dead", -284: "Children's Week", -364: "Darkmoon Faire", -366: "Lunar Festival", -369: "Midsummer Fire Festival",
                 -370: "Brewfest", -374: "Noblegarden", -375: "Pilgrim's Bounty", -376: "Love is in the Air"}
 # when each holiday runs (Holidays.dbc: start + duration in hours; the moving ones follow the real calendar) and the order they are listed in: the calendar year, Darkmoon Faire first
@@ -192,6 +196,9 @@ SEASON_DATES = {
     "Winter Veil": (12, "Dec 15 - Jan 2"),
 }
 SKIP_QUESTS = {550, 7863, 7864, 7865, 7866, 7867, 7868, 8260, 8261, 8262, 8263, 8264, 8265}   # quests Lore Master does not list at all: the Sun's Reach progression event (added below) and 550 "Battle of Hillsbrad" (deprecated in `disables`, replaced by 14351)
+def prev_pairs(where="PrevQuestID > 0"):
+    """(quest, PrevQuestID as stored) of quest_template_addon"""
+    return [(int(q_), int(p_)) for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE " + where)]
 # the nine "Welcome!" quests started by a Gift Voucher item: the core (Player.cpp, "Collector's Edition starter gift voucher") hands the voucher out only at character creation to accounts with the Collector's Edition flag, nothing else gives it: not obtainable in normal play, so not listed
 COLLECTORS_VOUCHER_QUESTS = {5805, 5841, 5842, 5843, 5844, 5847, 8547, 9278, 12781}
 SEASON_ZONES = {}   # filled by season_quests(): synthetic zone id (-1000 and below) -> event name
@@ -773,6 +780,7 @@ def write_zones():
                  "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0 OR q.QuestSortID IN (%s)" % ",".join(str(k) for k in list(TRADE_SORTS) + list(SEASON_SORTS) + list(CLASS_SORTS))
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(season_of)) if season_of else "")
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(everyquest())) if everyquest() else ""))
+    q_rows = [r for r in q_rows if int(r[0]) not in SKIP_QUESTS]   # quests Lore Master does not list (and no alt / chain / parent may mention them either)
     # a quest filed under a sub-area (Shadowglen, Northshire Valley, Sunstrider Isle, Coldarra, ...) belongs to the zone that holds it. Sub-areas named
     # after an instance are left alone: those quests live under Dungeons
     map_rows, map_s = dbc("Map.dbc")
@@ -789,7 +797,7 @@ def write_zones():
     eq_zone = everyquest()
     for r in q_rows:
         r[2] = str(zone_of(int(r[2])))
-        if int(r[2]) not in zones and int(r[2]) not in TRADE_SORTS and int(r[2]) not in CLASS_SORTS and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
+        if int(r[2]) not in zones and int(r[2]) not in TRADE_SORTS and int(r[2]) not in CLASS_SORTS and int(r[2]) not in BG_SORTS and eq_zone.get(int(r[0])) in zones and zones[eq_zone[int(r[0])]][0] not in inst_names:
             r[2] = str(eq_zone[int(r[0])])   # filed under a class / profession / odd sort in the database, but EveryQuest knows its zone
         if int(r[0]) in season_of:
             r[2] = str(season_of[int(r[0])])   # a holiday / event quest: listed under Seasons
@@ -825,7 +833,7 @@ def write_zones():
         sides.discard(0)
         if len(sides) == 1:
             qside[q] = sides.pop()
-    prevq = {int(r[0]): int(r[1]) for r in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0")}
+    prevq = dict(prev_pairs())
     for _ in range(12):
         for q, pq in prevq.items():
             if q not in qside and pq in qside:
@@ -1011,7 +1019,7 @@ def write_zones():
                         qg.setdefault(int(qq_), (p_[1], zid_, int(m_.group(1)[:4]) / 100.0, int(m_.group(1)[4:]) / 100.0))
 
     def where(qid, zone):
-        if zone not in bounds and zone > 0:
+        if zone not in bounds and zone > 0 and zone not in BG_SORTS:
             return ""
         if zone not in bounds:   # a profession quest: no zone of its own, so say where the giver really stands
             for kind, e in starters.get(qid, []):
@@ -1178,7 +1186,7 @@ def write_zones():
     roots = {int(r[0]) for r in sql("SELECT quest FROM creature_queststarter")} | {int(r[0]) for r in sql("SELECT quest FROM gameobject_queststarter")} \
         | {int(r[0]) for r in sql("SELECT startquest FROM item_template WHERE startquest > 0")}
     parents = defaultdict(set)
-    for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0"):
+    for q_, p_ in prev_pairs():
         parents[int(q_)].add(int(p_))
     for q_, n_ in sql("SELECT ID, NextQuestID FROM quest_template_addon WHERE NextQuestID > 0"):
         parents[int(n_)].add(int(q_))
@@ -1198,6 +1206,11 @@ def write_zones():
                     todo.extend(parents.get(x_, ()))
             _anc[q_] = seen
         return _anc[q_]
+    for k_ in list(parents):   # a quest that is not listed is no step of any chain
+        if k_ in SKIP_QUESTS:
+            del parents[k_]
+        else:
+            parents[k_] -= SKIP_QUESTS
     def related(a_, b_):
         # one is a step in front of the other, however many steps apart (Captain Sanders' Hidden Treasure 136 -> 138 -> 139 -> 140): two quests with the same
         # title in one zone are then a CHAIN (get the ore, deliver the ore), not two versions
@@ -1223,11 +1236,21 @@ def write_zones():
     for r_ in q_rows:
         if int(r_[0]) in excl_group:
             xg_same[(re.sub(r'\s*\.\.\.$', '', r_[1].strip()).lower(), excl_group[int(r_[0])])].append(int(r_[0]))
+    # an either / or with DIFFERENT titles (Get the Gnomes Drunk / Get the Goblins Drunk: same ExclusiveGroup, doing one shuts out the other): each is an alternative of
+    # the other (the chain panel and the "done" of a step use that). Profession specialties (TRADE_SORTS) are NOT. Every real choice (different titles) also gets xg=: once you
+    # took one (done or in your log) the journal HIDES the others and what follows them (the Anachronos paths in Tanaris: Protector / Conqueror / Invoker).
+    xg_all = defaultdict(list)
+    for r_ in q_rows:
+        if int(r_[0]) in excl_group and int(r_[0]) not in SKIP_QUESTS and int(r_[2]) not in TRADE_SORTS:
+            xg_all[excl_group[int(r_[0])]].append(int(r_[0]))
     byzone = defaultdict(list)
     for r in q_rows:
         if int(r[0]) in SKIP_QUESTS or int(r[0]) in COLLECTORS_VOUCHER_QUESTS:
             continue
-        if int(r[0]) in season_of:
+        if int(r[2]) in BG_SORTS:
+            if int(r[0]) not in obtainable or int(r[0]) in dead_quests():
+                continue   # a battleground quest is listed when something (a giver, an item, an earlier quest) can give it
+        elif int(r[0]) in season_of:
             pass   # seasonal quests are always listed (EveryQuest and the obtainable check do not know most of them)
         elif eq_zone:
             if int(r[0]) not in eq_zone and int(r[0]) not in QUEST_BY_HAND:   # EveryQuest (the stock quest list) does not know it: not a quest of this game (Cataclysm leftovers, test quests, ...)
@@ -1237,7 +1260,7 @@ def write_zones():
         qid, ttl, zone = int(r[0]), r[1], int(r[2])
         if QUEST_BY_HAND.get(qid, {}).get("zone"):   # filed under a dungeon (not a zone of the journal): list it under the zone of the dungeon's door
             zone = next((z_ for z_, v_ in zones.items() if v_[0] == QUEST_BY_HAND[qid]["zone"]), zone)
-        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES and zone not in CLASS_SORTS) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and zone not in SEASON_ZONES) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
+        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES and zone not in CLASS_SORTS and zone not in BG_SORTS) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and zone not in SEASON_ZONES and zone not in BG_SORTS) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
                 or re.search(r'\[PLACEHOLDER\]|<[A-Z ]{3,}>|\bTODO\b', r[21] if len(r) > 21 else '', re.I):
             continue
         if qid in RIDING_PAMPHLET_RACES:
@@ -1247,7 +1270,7 @@ def write_zones():
         prev, nxt = int(r[8]), int(r[9])
         rewards = [int(x) for x in r[11:21] if int(x)]
         byzone[zone].append("{id=%d,t=%s,l=%d,a=%d,rm=%d,cm=%d,f=%d,alt={%s}%s%s,g=%s,pre=%s,fol=%s,obj=%s,r={%s}}" % (
-            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else []) + (xg_same.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), excl_group[qid]), []) if qid in excl_group else [])) if a != qid and not related(qid, a)), ((",sk=%d" % zone_skill[qid]) if qid in zone_skill else "") + (",xg=%d" % excl_group[qid] if zone in TRADE_SORTS and qid in excl_group and len(xg_titles[excl_group[qid]]) > 1 else ""), (lambda w_: w_ + turn_in(qid, zone, w_, starters.get(qid, [])))(where_xy(qid, zone)), lua(QUEST_BY_HAND.get(qid, {}).get("g") or where(qid, zone)),
+            qid, lua(ttl), int(r[4]), int(r[3]), int(r[5]), int(r[7]), qside.get(qid, 0), ",".join(str(a) for a in dict.fromkeys(same_q.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), zone), []) + (same_next.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), rnext[qid]), []) if qid in rnext else []) + (xg_same.get((re.sub(r'\s*\.\.\.$', '', ttl.strip()).lower(), excl_group[qid]), []) if qid in excl_group else []) + (xg_all.get(excl_group[qid], []) if qid in excl_group and zone not in TRADE_SORTS else [])) if a != qid and not related(qid, a)), ((",sk=%d" % zone_skill[qid]) if qid in zone_skill else "") + (",xg=%d" % excl_group[qid] if qid in excl_group and len(xg_titles[excl_group[qid]]) > 1 else ""), (lambda w_: w_ + turn_in(qid, zone, w_, starters.get(qid, [])))(where_xy(qid, zone)), lua(QUEST_BY_HAND.get(qid, {}).get("g") or where(qid, zone)),
             lua(title.get(prev, "") if prev > 0 else ""), lua(title.get(nxt, "") if nxt > 0 else ""), lua(QUEST_BY_HAND.get(qid, {}).get("obj") or objectives(r[0], r[21] if len(r) > 21 else "")), ",".join(str(x) for x in rewards)))
         if qid in item_start and not starters.get(qid) and "note" not in QUEST_BY_HAND.get(qid, {}) and zone not in SEASON_ZONES:   # an item starts it: say so, say where it comes from and what the marker shows
             _src = [cr_name.get(e_, "") for k_, e_ in item_src.get(qid, []) if k_ == "c"] + [go_name.get(e_, "") for k_, e_ in item_src.get(qid, []) if k_ == "g"]
@@ -1312,8 +1335,11 @@ def write_zones():
     for zone, items in byzone.items():
         quests = [i for i in items if isinstance(i, str)]
         lv = sorted(i[1] for i in items if not isinstance(i, str))
-        zl.append((0 if zone < 0 else (lv[len(lv) // 2] if lv else 0), SEASON_ZONES[zone] if zone in SEASON_ZONES else (CLASS_SORTS[zone][0] if zone in CLASS_SORTS else TRADE_SORTS[zone] if zone < 0 else zones[zone][0]), zone, quests))
+        zl.append((0 if zone < 0 or zone in BG_SORTS else (lv[len(lv) // 2] if lv else 0), BG_SORTS[zone][0] if zone in BG_SORTS else SEASON_ZONES[zone] if zone in SEASON_ZONES else (CLASS_SORTS[zone][0] if zone in CLASS_SORTS else TRADE_SORTS[zone] if zone < 0 else zones[zone][0]), zone, quests))
     for lvl, name, zone, quests in sorted(zl):
+        if zone in BG_SORTS:   # a battleground: its quests under its own name, listed after everything else
+            lines.append("{id=%d,name=%s,bg=1,so=%d,map=-1,lvl=0,quests={\n%s}}," % (zone, lua(name), BG_SORTS[zone][1], ",\n".join(quests)))
+            continue
         if zone < 0:   # a profession: its quests are listed under the name of the skill, only for characters that have it; a season: always listed
             sd_ = SEASON_DATES.get(name) if zone in SEASON_ZONES else None
             kind_ = ("class=%d" % CLASS_SORTS[zone][1]) if zone in CLASS_SORTS else ("season=1" if zone in SEASON_ZONES else "trade=1")
@@ -1394,9 +1420,9 @@ def write_chains():
     area_rows, area_s = dbc("AreaTable.dbc")
     area_name = {r[0]: area_s(r[11]) for r in area_rows}
     parents, children = defaultdict(set), defaultdict(set)
-    prevq = {int(q_): abs(int(p_)) for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID <> 0")}
+    prevq = {q_: abs(p_) for q_, p_ in prev_pairs("PrevQuestID <> 0")}
     def link(a, b):
-        if a and b and a != b:
+        if a and b and a != b and a not in SKIP_QUESTS and b not in SKIP_QUESTS:   # a quest that is not listed is no step of a chain
             parents[b].add(a)
             children[a].add(b)
     # a quest that has a prerequisite follows exactly that quest. "Offered after" links (NextQuestID / RewardNextQuest) only count when the quest they
@@ -1409,6 +1435,41 @@ def write_chains():
     for q_, n_ in sql("SELECT ID, RewardNextQuest FROM quest_template WHERE RewardNextQuest > 0"):
         if prevq.get(int(n_), 0) in (0, int(q_)):
             link(int(q_), int(n_))
+    # ONE correction to that, found with 11204 "Return to Krog". The game accepts ANY of: the quest's own PrevQuestID, or any quest whose NextQuestID points at it
+    # (ObjectMgr.cpp "fill additional data stores", Player::SatisfyQuestPreviousQuest). When the PrevQuestID has nothing behind it (that prerequisite does not itself
+    # name the quest, and it is not the same NPC / object that takes it in and gives the next one) and ANOTHER quest names it with NextQuestID, the journal follows that
+    # other quest, but only if its history is longer (1276 The Black Shield, a 5 step chain, against 1273 Questioning Reethe, 2 steps). A short shortcut never cuts a long
+    # chain short (The Agony and the Darkness stays at the end of its 14 steps, not after the one step Vile Plans). Decided from the world DB alone, for every player.
+    named_by = defaultdict(set)   # quest -> the quests that name it with NextQuestID
+    for q_, n_ in sql("SELECT ID, NextQuestID FROM quest_template_addon WHERE NextQuestID > 0"):
+        named_by[int(n_)].add(int(q_))
+    ends, starts = defaultdict(set), defaultdict(set)   # who takes a quest in / gives it out
+    for kind, tab in (("c", "creature"), ("g", "gameobject")):
+        for e_, q_ in sql("SELECT id, quest FROM %s_questender" % tab):
+            ends[int(q_)].add((kind, int(e_)))
+        for e_, q_ in sql("SELECT id, quest FROM %s_queststarter" % tab):
+            starts[int(q_)].add((kind, int(e_)))
+    depth_memo = {}
+    def depth(x):
+        """quests leading up to x along its longest way in, x included"""
+        if x not in depth_memo:
+            depth_memo[x] = 1   # a cycle in the data stops here
+            depth_memo[x] = 1 + max((depth(p) for p in parents.get(x, ()) if p != x), default=0)
+        return depth_memo[x]
+    switch = {}
+    for b, p_ in sorted(prevq.items()):
+        if p_ in named_by.get(b, ()) or ends.get(p_, set()) & starts.get(b, set()):
+            continue   # the prerequisite is backed up: p names b, or the same NPC / object hands over
+        rivals = [n for n in named_by.get(b, ()) if n != p_ and n not in SKIP_QUESTS]
+        best = max(rivals, key=lambda n: (depth(n), -n), default=None)
+        if best is not None and depth(best) > depth(p_):
+            switch[b] = (p_, best)
+    for b, (p_, best) in sorted(switch.items()):   # applied only after all were decided, so the depths above are those of the plain graph
+        children[p_].discard(b)
+        parents[b].discard(p_)
+        link(best, b)
+        prevq[b] = best
+    print("chains: %d unbacked PrevQuestID links replaced by a longer NextQuestID way in: %s" % (len(switch), sorted(switch)))
     masks = {int(r[0]): (int(r[1]), int(r[2])) for r in sql("SELECT q.ID, q.AllowableRaces, IFNULL(a.AllowableClasses, 0) FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID")}
     title = {int(r[0]): r[1] for r in sql("SELECT ID, LogTitle FROM quest_template")}
     cname = {int(r[0]): r[1] for r in sql("SELECT entry, name FROM creature_template")}
@@ -1463,20 +1524,24 @@ def write_chains():
                 break
             down.append(nxt); seen.add(nxt); cur = nxt
         return list(reversed(up)) + [x] + down
+    xgrp = {int(a_): int(b_) for a_, b_ in sql("SELECT ID, ExclusiveGroup FROM quest_template_addon WHERE ExclusiveGroup > 0")}
     def variants(y):
-        """the quests that are the same step for the other faction: same quests before and after, race masks that do not overlap (Myzrael's Allies 653 / 688)"""
+        """the quests that are the same step: (1) the other faction's version, the same quests before and after and race masks that do not overlap (Myzrael's Allies
+        653 / 688); (2) the other half of an either / or, the same quests before and after and the same positive ExclusiveGroup (Get the Gnomes Drunk 1120 / Get the
+        Goblins Drunk 1121: doing one shuts out the other, both lead to Report Back to Fizzlebub)"""
         ry = masks.get(y, (0, 0))[0]
         out = {y}
-        if ry:
-            sib = set()
-            for pz in parents.get(y, ()):
-                sib |= children.get(pz, set())
-            for cz in children.get(y, ()):
-                sib |= parents.get(cz, set())
-            for z in sib:
-                rz = masks.get(z, (0, 0))[0]
-                if z != y and rz and not rz & ry and parents.get(z, set()) == parents.get(y, set()) and children.get(z, set()) == children.get(y, set()):
-                    out.add(z)
+        sib = set()
+        for pz in parents.get(y, ()):
+            sib |= children.get(pz, set())
+        for cz in children.get(y, ()):
+            sib |= parents.get(cz, set())
+        for z in sib:
+            if z == y or parents.get(z, set()) != parents.get(y, set()) or children.get(z, set()) != children.get(y, set()):
+                continue
+            rz = masks.get(z, (0, 0))[0]
+            if (ry and rz and not rz & ry) or (xgrp.get(y) and xgrp.get(y) == xgrp.get(z)):
+                out.add(z)
         return tuple(sorted(out))
     chains, index, members = [], {}, {}
     for x in sorted(wanted):

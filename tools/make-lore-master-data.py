@@ -196,6 +196,11 @@ SEASON_DATES = {
     "Winter Veil": (12, "Dec 15 - Jan 2"),
 }
 SKIP_QUESTS = {550, 7863, 7864, 7865, 7866, 7867, 7868, 8260, 8261, 8262, 8263, 8264, 8265}   # quests Lore Master does not list at all: the Sun's Reach progression event (added below) and 550 "Battle of Hillsbrad" (deprecated in `disables`, replaced by 14351)
+# dead copies: nothing on the server starts them, no other quest needs them, and a quest of the same name with a known giver is listed next to them
+SKIP_QUESTS |= {781, 3638, 11790, 12479, 12586, 12881, 13052, 13173, 13417, 13429, 13524, 13825, 13826, 14436, 14437, 14438, 14439, 14440}
+# flagged repeatable in the database (their item drops again), so the repeatable filter would hide them, but they are a step of a normal chain:
+# Morrowgrain Research -> The Mystery of Morrowgrain, Recover the Key! -> Return to Primal Torntusk, The Monogrammed Sash -> The Captain's Cutlass
+REPEATABLE_STEPS = {3785, 7846, 8552}
 def prev_pairs(where="PrevQuestID > 0"):
     """(quest, PrevQuestID as stored) of quest_template_addon"""
     return [(int(q_), int(p_)) for q_, p_ in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE " + where)]
@@ -256,6 +261,7 @@ QUEST_BY_HAND = {
     # marked Unobtainable by the owner (their notes in the instance lists say the quest can no longer be started)
     6804: {"un": True, "note": "Nothing on this server gives this quest: Duke Hydraxis only turns it in. Eye of the Emberseer needs it."},
     6822: {"un": True}, 6824: {"un": True}, 9257: {"un": True}, 7507: {"un": True}, 7509: {"un": True},
+    12480: {"un": True, "note": "Nobody on this server gives this quest or takes it in. You can go to Northrend without it."},
     12616: {"un": True}, 7490: {"un": True}, 7495: {"un": True},
     3512: {"note": "This quest ends abruptly. Its text suggests the story goes on, but it does not."},
     3374: {"pos": (0, -10717.5, -2536.47, "Swamp of Sorrows"), "g": "Itharius (14, 72)", "note": "Must have Chained Essence of Eranikus in inventory."},
@@ -764,6 +770,79 @@ def all_of_note(qid, existing=""):
     return "You must hand in all of these before this quest is offered: %s." % ", ".join(names)
 
 
+def start_item_chances():
+    """-> {(quest id, "c" / "g", entry): chance in percent} that a kill / an opened chest gives the item that starts the quest, worked out the way the core rolls loot:
+    a plain row has its own chance; in a group ONE item is picked (rows with chance 0 share what the others leave); a reference multiplies with the chance inside it.
+    Conditions on these rows only ask whether YOU can get the item (faction, an earlier quest), so the chance is the one for a character who can; two rows with
+    conditions are alternatives (on the quest / quest done), not two tries. None = not known (a condition inside a group): no chance is shown."""
+    items = defaultdict(set)   # item -> quests it starts
+    for q_, i_ in sql("SELECT startquest, entry FROM item_template WHERE startquest > 0"):
+        items[int(i_)].add(int(q_))
+    conditioned = {(int(t_), int(g_), int(e_)) for t_, g_, e_ in sql("SELECT SourceTypeOrReferenceId, SourceGroup, SourceEntry FROM conditions WHERE SourceTypeOrReferenceId IN (1, 4, 10)")}
+    tables = {}
+    for name, ctype in (("creature", 1), ("gameobject", 4), ("reference", 10)):
+        t = defaultdict(list)
+        for e_, i_, r_, c_, g_, m_ in sql("SELECT Entry, Item, Reference, ABS(Chance), GroupId, MaxCount FROM %s_loot_template WHERE LootMode & 1" % name):
+            t[int(e_)].append((int(i_), int(r_), float(c_), int(g_), int(m_), (ctype, int(e_), int(i_)) in conditioned))
+        tables[name] = t
+
+    def chance(name, entry, item, depth=0):
+        """0..1, or None when it is not known"""
+        rows, miss, alt = tables[name].get(entry, []), 1.0, 0.0
+        for i_, r_, c_, g_, m_, cond in rows:
+            if r_:
+                inner = chance("reference", abs(r_), item, depth + 1) if depth < 5 else 0
+                if inner == 0:
+                    continue
+                if inner is None:
+                    return None
+            elif i_ == item:
+                inner = 1.0
+            else:
+                continue
+            if g_:
+                group = [x for x in rows if x[3] == g_]
+                if any(x[5] for x in group):
+                    return None
+                told = sum(x[2] for x in group)
+                if told > 100.01:
+                    return None   # more than 100 % in one group: the order decides
+                c_ = c_ or max(0.0, 100 - told) / sum(1 for x in group if not x[2])
+            p = min(c_, 100.0) / 100
+            p = p * inner if not r_ else p * (1 - (1 - inner) ** max(1, m_))
+            if cond or (r_ and any(x[5] for x in tables["reference"].get(abs(r_), []) if x[0] == item)):
+                alt = max(alt, p)
+            else:
+                miss *= 1 - p
+        return 1 - miss * (1 - alt)
+
+    out = {}
+    for kind, name, q in (("c", "creature", "SELECT entry, lootid FROM creature_template WHERE lootid > 0"), ("g", "gameobject", "SELECT entry, Data1 FROM gameobject_template WHERE type = 3 AND Data1 > 0")):
+        refs = set()   # reference tables that hold one of the items, however deep
+        for _ in range(6):
+            refs |= {e_ for e_, rows in tables["reference"].items() if any((not r[1] and r[0] in items) or abs(r[1]) in refs for r in rows if r[1] or r[0] in items)}
+        for entry, loot in sql(q):
+            rows = tables[name].get(int(loot), [])
+            wanted = set(items) if any(abs(r[1]) in refs for r in rows if r[1]) else {r[0] for r in rows if not r[1] and r[0] in items}
+            for item in wanted:
+                p = chance(name, int(loot), item)
+                if p != 0:
+                    for q_ in items[item]:
+                        out[(q_, kind, int(entry))] = None if p is None else p * 100
+    return out
+
+
+def chance_text(values):
+    """" The chance is 25%." for sources that do not always give the item; "" when they do or it is not known"""
+    if not values or any(v is None for v in values) or min(values) >= 99.5:
+        return ""
+    num = lambda v: "%d" % round(v) if v >= 9.95 else ("%.1f" % v if v >= 0.95 else "%.2g" % v).rstrip("0").rstrip(".") if "." in ("%.1f" % v) else "%d" % v
+    lo, hi = num(min(values)), num(max(values))
+    if max(values) < min(values) * 1.1:   # 3.2% and 3.3%: one number is enough
+        lo = hi
+    return " The chance is about %s%% each time." % lo if lo == hi else " The chance is about %s%% to %s%% each time, depending on the source." % (lo, hi)
+
+
 def write_zones():
     """Zones.lua: every overworld zone with its quests (not daily / repeatable), who starts them and where, prerequisite and follow-up titles"""
     area_rows, area_s = dbc("AreaTable.dbc")
@@ -870,6 +949,7 @@ def write_zones():
             _raw[int(qq_)].append((float(ch_) or 1.0, "c", int(e_)))
     for qq_, e_ in sql("SELECT DISTINCT i.startquest, v.entry FROM item_template i JOIN npc_vendor v ON v.item = i.entry WHERE i.startquest > 0"):
         _raw[int(qq_)].append((100.0, "c", int(e_)))
+    drop_chance = start_item_chances()
     item_reward_of = {}   # quest id -> title of a quest whose reward is the item that starts it (or the container item it comes out of)
     item_reward_quests = defaultdict(list)   # quest id -> ids of those reward quests: the item is handed to you where they are handed in
     for qq_, ttl_, rid_ in sql("SELECT i.startquest, q.LogTitle, q.ID FROM item_template i JOIN quest_template q ON i.entry IN (q.RewardItem1, q.RewardItem2, q.RewardItem3, q.RewardItem4, q.RewardChoiceItemID1, q.RewardChoiceItemID2, q.RewardChoiceItemID3, q.RewardChoiceItemID4, q.RewardChoiceItemID5, q.RewardChoiceItemID6) WHERE i.startquest > 0 AND q.ID <> i.startquest"):
@@ -1260,7 +1340,7 @@ def write_zones():
         qid, ttl, zone = int(r[0]), r[1], int(r[2])
         if QUEST_BY_HAND.get(qid, {}).get("zone"):   # filed under a dungeon (not a zone of the journal): list it under the zone of the dungeon's door
             zone = next((z_ for z_, v_ in zones.items() if v_[0] == QUEST_BY_HAND[qid]["zone"]), zone)
-        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES and zone not in CLASS_SORTS and zone not in BG_SORTS) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and zone not in SEASON_ZONES and zone not in BG_SORTS) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
+        if (zone not in zones and zone not in TRADE_SORTS and zone not in SEASON_ZONES and zone not in CLASS_SORTS and zone not in BG_SORTS) or (((int(r[6]) & 4096) or (int(r[10]) & 1)) and qid not in REPEATABLE_STEPS and zone not in SEASON_ZONES and zone not in BG_SORTS) or not ttl or re.search(r'^<|^\[|<[^>]*>|unused|deprecated|\bDNT\b|\bTEST\b|zzold|\(old\)|\breuse\b|\bPH\b|\bobsolete\b|\bflag\b|\bCOPY\b|DEPR[A-Z]*|\bToWoW\b|^[\W_]+$', ttl, re.I) \
                 or re.search(r'\[PLACEHOLDER\]|<[A-Z ]{3,}>|\bTODO\b', r[21] if len(r) > 21 else '', re.I):
             continue
         if qid in RIDING_PAMPHLET_RACES:
@@ -1277,6 +1357,8 @@ def write_zones():
             _src = list(dict.fromkeys(n_ for n_ in _src if n_))
             _drop = (("It comes from " + ", ".join(_src[:3]) + (" and others" if len(_src) > 3 else "") + ".") if _src else (("The item is a reward of the quest \"%s\", or comes out of one of its rewards." % item_reward_of[qid]) if qid in item_reward_of else "The server data does not say where the item comes from."))
             _where = "The marker shows one place you can get the item." if any(spawns.get(k_) for k_ in item_src.get(qid, [])) else ("The marker shows where that quest is handed in." if not _src and qid in item_reward_of and item_reward_quests.get(qid) else ("There is no marker for it." if not _src and qid not in item_reward_of else ""))
+            if _src:
+                _drop += chance_text([drop_chance.get((qid, k_, e_)) for k_, e_ in item_src[qid]])
             QUEST_BY_HAND.setdefault(qid, {})["note"] = "This quest starts from an item (%s), not from an NPC. %s %s" % (item_start[qid], _drop, _where)
         _multi = all_of_note(qid, QUEST_BY_HAND.get(qid, {}).get("note", ""))
         if _multi:
@@ -1347,6 +1429,15 @@ def write_zones():
             continue
         lines.append("{id=%d,name=%s%s,map=%d,lvl=%d,quests={\n%s}}," % (zone, lua(short_zone(name)), (",zn=" + lua(name)) if short_zone(name) != name else "", zones[zone][1], lvl, ",\n".join(quests)))
     lines.append("}")
+    # the server refuses a quest for good once the quest it leads to is started or done (Player::SatisfyQuestNextChain: RewardNextQuest; SatisfyQuestBreadcrumb: BreadcrumbForQuestId)
+    closed_by = defaultdict(list)
+    for q_, n_, b_, rep_ in sql("SELECT q.ID, q.RewardNextQuest, IFNULL(a.BreadcrumbForQuestId, 0), IFNULL((n.Flags & 4096) OR (IFNULL(na.SpecialFlags, 0) & 1), 0) FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID "
+                                "LEFT JOIN quest_template n ON n.ID = q.RewardNextQuest LEFT JOIN quest_template_addon na ON na.ID = n.ID WHERE q.RewardNextQuest > 0 OR a.BreadcrumbForQuestId > 0"):
+        for x_ in ([int(n_)] if int(n_) > 0 and rep_ == "0" else []) + ([int(b_)] if int(b_) > 0 else []):   # a finished repeatable quest does not count as done
+            if x_ in title and x_ != int(q_) and x_ not in season_of and x_ not in closed_by[int(q_)]:   # a holiday quest opens again next year
+                closed_by[int(q_)].append(x_)
+    lines.append("-- LM_ClosedBy[quest] = { quests }: once one of these is in your log or done, the server no longer gives you the quest")
+    lines.append("LM_ClosedBy = {" + ",".join("[%d]={%s}" % (q_, ",".join(map(str, v_))) for q_, v_ in sorted(closed_by.items()) if v_) + "}")
     open(OUT_ZONES, "w", encoding="utf8").write("\n".join(lines) + "\n")
     print("wrote %s: %d zones, %d quests" % (os.path.relpath(OUT_ZONES), len(zl), sum(len(z[3]) for z in zl)))
 
@@ -1579,6 +1670,83 @@ def write_chains():
     path = os.path.join(os.path.dirname(OUT), "Chains.lua")
     open(path, "w", encoding="utf8").write("\n".join(lines) + "\n")
     print("wrote %s: %d chains, %d quests in them" % (os.path.relpath(path), len(chains), len(used)))
+
+
+def write_reps():
+    """Reps.lua: the reputation rules of the quests in Zones.lua / Data.lua. "min" / "max": to take the quest, "end": to hand it in. A quest whose givers all
+    belong to a faction that starts below Neutral gets a "min" of 0 (they do not talk to you before that). The addon shows a rule only while it is in the way."""
+    listed = set()
+    for fn in (OUT, OUT_ZONES):
+        listed |= {int(x) for x in re.findall(r'\{id=(\d+),t="', open(fn, encoding="utf8").read())}
+    fac_rows, fs = dbc("Faction.dbc")
+    fac = {r[0]: r for r in fac_rows}
+    signed = lambda v: v - 2 ** 32 if v >= 2 ** 31 else v
+    playable = 1791   # the ten races of 3.3.5
+
+    def bases(f):   # [(race mask, starting reputation)]
+        return [(fac[f][2 + i] & playable, signed(fac[f][10 + i])) for i in range(4) if fac[f][2 + i] & playable]
+    rules = defaultdict(dict)   # quest -> {(faction, kind): value}
+
+    def rule(q, f, kind, v):
+        if q in listed and f in fac:
+            old = rules[q].get((f, kind))
+            rules[q][(f, kind)] = v if old is None else (min if kind == "max" else max)(old, v)
+    for r in sql("SELECT ID, RequiredMinRepFaction, RequiredMinRepValue, RequiredMaxRepFaction, RequiredMaxRepValue FROM quest_template_addon"):
+        q, f1, v1, f2, v2 = map(int, r)
+        if f1:
+            rule(q, f1, "min", v1)
+        if f2:
+            rule(q, f2, "max", v2)
+    # the reputation objective: the first is needed to finish, the second is a maximum to take the quest (Player::SatisfyQuestReputation in the core)
+    for r in sql("SELECT ID, RequiredFactionId1, RequiredFactionValue1, RequiredFactionId2, RequiredFactionValue2 FROM quest_template WHERE RequiredFactionId1 > 0 OR RequiredFactionId2 > 0"):
+        q, f1, v1, f2, v2 = map(int, r)
+        if f1:
+            rule(q, f1, "end", v1)
+        if f2:
+            rule(q, f2, "max", v2)
+    tmpl = {r[0]: r[1] for r in dbc("FactionTemplate.dbc")[0]}
+    givers = defaultdict(set)
+    for q, t in sql("SELECT s.quest, t.faction FROM creature_queststarter s JOIN creature_template t ON t.entry = s.id"):
+        givers[int(q)].add(tmpl.get(int(t), 0))
+    other = {int(r[0]) for r in sql("SELECT quest FROM gameobject_queststarter UNION SELECT startquest FROM item_template WHERE startquest > 0")}
+    for q, fs_ in givers.items():
+        if q in other or len(fs_) != 1:
+            continue
+        f = next(iter(fs_))
+        if f in fac and signed(fac[f][1]) >= 0 and bases(f) and all(v < 0 for _, v in bases(f)):
+            rule(q, f, "min", 0)
+    lines, used = ["-- generated by tools/make-lore-master-data.py: do not edit", "LM_Reps={"], set()
+    for q in sorted(rules):
+        rs_ = [(f, v, kind) for (f, kind), v in rules[q].items()]
+        rs_ = [x for x in rs_ if not (x[2] == "end" and rules[q].get((x[0], "min"), -99999) >= x[1])]   # finishing asks no more than taking it does
+        rs_.sort(key=lambda x: ({"min": 0, "max": 1, "end": 2}[x[2]], x[0]))
+        used |= {x[0] for x in rs_}
+        lines.append("[%d]={%s}," % (q, ",".join('{%d,%d,"%s"}' % x for x in rs_)))
+    lines += ["}", "LM_RepFactions={"]
+    for f in sorted(used):
+        lines.append("[%d]={n=%s,b={%s}}," % (f, lua(fs(fac[f][23])), ",".join("{%d,%d}" % x for x in bases(f))))
+    lines.append("}")
+    # Aldor / Scryers: the quests of one side (its reputation is asked for, all givers belong to it, or it follows such a quest). 0 = the way back for somebody who
+    # changes sides ("Strained Supplies", "Voren'thal's Visions": only below Neutral with the side they help)
+    side = {}
+    for q in listed:
+        mins = {f for (f, kind) in rules.get(q, {}) if f in (932, 934) and kind == "min"}
+        if len(mins) == 1:
+            side[q] = next(iter(mins))
+        elif q not in other and len(givers.get(q, ())) == 1 and next(iter(givers[q])) in (932, 934):
+            side[q] = next(iter(givers[q]))
+        elif any(f in (932, 934) and kind == "max" and v <= 0 for (f, kind), v in rules.get(q, {}).items()):
+            side[q] = 0
+    prev = {int(a): int(b) for a, b in sql("SELECT ID, PrevQuestID FROM quest_template_addon WHERE PrevQuestID > 0")}
+    for _ in range(12):
+        for q in listed - set(side):
+            if side.get(prev.get(q)):
+                side[q] = side[prev[q]]
+    lines.append("-- LM_RepSide[quest] = 932 The Aldor, 934 The Scryers, 0 = the way back when you change sides")
+    lines.append("LM_RepSide={" + ",".join("[%d]=%d" % x for x in sorted(side.items())) + "}")
+    path = os.path.join(ADDON_DIR, "Reps.lua")
+    open(path, "w", encoding="utf8").write("\n".join(lines) + "\n")
+    print("wrote %s: %d quests, %d factions" % (os.path.relpath(path), len(rules), len(used)))
 
 
 def main():
@@ -1948,8 +2116,9 @@ def main():
     open(OUT, "w", encoding="utf8").write("\n".join(lines) + "\n")
     write_zones()
     write_chains()
+    write_reps()
     print("wrote %s: %d instances, %d bosses (%d with no AtlasLoot match: their loot is unfiltered), %d loot entries, %d quests" % (os.path.relpath(OUT), sum(1 for m in enc if enc[m]), count_b, matched_none, count_i, sum(len(v) for v in quests.values())))
 
 
 if __name__ == "__main__":
-    main()
+    write_reps() if "--reps" in sys.argv else main()   # --reps: only Reps.lua, from the Zones.lua / Data.lua that are there

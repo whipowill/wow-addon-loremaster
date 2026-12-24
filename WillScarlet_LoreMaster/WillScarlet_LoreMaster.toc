@@ -8,4 +8,8 @@
 Data.lua
 Zones.lua
 Chains.lua
+Reps.lua
+Reputation.lua
+Summaries.lua
+ZoneSummaries.lua
 WillScarlet_LoreMaster.lua

@@ -188,8 +188,19 @@ local function OtherSpecialty(q)
     return false
 end
 
+-- a quest you skipped and can never get any more: the server refuses it once the quest it leads to is in your log or done (Heeding the Call after Moonglade)
+local function ClosedForGood(q)
+    local later = q.id and LM_ClosedBy and LM_ClosedBy[q.id]
+    if not later or QuestState(q) ~= 0 then return false end
+    for _, id in ipairs(later) do
+        if StateOf(id) ~= 0 then return true end
+    end
+    return false
+end
+
 local function QuestVisible(q)
-    if not ClassOk(q) or not SkillOk(q) or OtherSpecialty(q) then return false end   -- a class quest of another class, or one for a profession you do not have
+    if not ClassOk(q) or not SkillOk(q) or OtherSpecialty(q) or ClosedForGood(q) then return false end
+    if q.id and LM_OtherSide and StateOf(q.id) == 0 and LM_OtherSide(q.id, StateOf) then return false end   -- Aldor / Scryers: the other side (what you did or hold stays)   -- a class quest of another class, or one for a profession you do not have
     if q.rm then   -- a zone quest: race / class masks (0 = everybody)
         if not myRace then
             local _, r = UnitRace("player"); local _, c = UnitClass("player")
@@ -684,18 +695,30 @@ local function StepPlace(id)
     return nil
 end
 
--- the steps of q's chain that are yours (see below), or nil when q is in no chain of two or more
-local function BuildChain(q)
-    local idx = LM_ChainOf and (LM_ChainOf[q.id] or (q.alt and (function() for _, a in ipairs(q.alt) do if LM_ChainOf[a] then return LM_ChainOf[a] end end end)()))
-    local all = idx and LM_Chains[idx]
-    if not all or #all < 2 then return nil end
-    local function isThis(id)
-        if id == q.id then return true end
-        if q.alt then for _, a in ipairs(q.alt) do if a == id then return true end end end
-        return false
+-- the state of a chain step: the best of its versions. A step counts as done when the quest's own page says so too (QuestState: you did another version of it), except
+-- when that other version is a step of this same chain (two different quests with one name)
+local function StepState(ids, inChain)
+    local best = 0
+    for _, id in ipairs(ids) do
+        local st = StateOf(id)
+        if st == 0 then
+            local rec = QuestRec(id)
+            for _, a in ipairs(rec and rec.alt or {}) do
+                if not inChain[a] then
+                    local s2 = StateOf(a)
+                    if s2 == 4 then st = 4 elseif s2 > st then st = s2 end
+                end
+            end
+        end
+        if st == 4 then return 4 end
+        if st > best then best = st end
     end
-    -- only the steps that are yours: a chain can hold both factions' versions, or a step for another class
-    local chain, groups = {}, {}   -- groups[i] = every version of step i (other faction's, or the other half of an either / or): the step is done when ANY of them is
+    return best
+end
+
+-- the steps of one chain that are yours: a chain can hold both factions' versions, or a step for another class
+local function StepsOf(all, isThis)
+    local chain, groups, inChain = {}, {}, {}   -- groups[i] = every version of step i (other faction's, or the other half of an either / or): the step is done when ANY of them is
     local function visible(id)
         local info = LM_ChainInfo[id] or {}
         return QuestVisible({ rm = info.rm or 0, cm = info.cm or 0, f = 0, a = 0 })
@@ -703,18 +726,85 @@ local function BuildChain(q)
     for _, step in ipairs(all) do
         local pick
         if type(step) == "table" then   -- the same step for other races / factions (Myzrael's Allies: Alliance and Horde version): the one that is yours
+            for _, id in ipairs(step) do inChain[id] = true end
             for _, id in ipairs(step) do if isThis(id) then pick = id; break end end
             if not pick then for _, id in ipairs(step) do if visible(id) then pick = id; break end end end
-        elseif isThis(step) or visible(step) then
-            pick = step
+        else
+            inChain[step] = true
+            if isThis(step) or visible(step) then pick = step end
         end
         if pick then
             table.insert(chain, pick)
             table.insert(groups, type(step) == "table" and step or { step })
         end
     end
+    return chain, groups, inChain
+end
+
+local chainsWith   -- quest id -> every chain it is a step of (LM_ChainOf only knows one)
+local function ChainsWith(id)
+    if not chainsWith then
+        chainsWith = {}
+        for i, all in ipairs(LM_Chains) do
+            for _, step in ipairs(all) do
+                for _, s in ipairs(type(step) == "table" and step or { step }) do
+                    chainsWith[s] = chainsWith[s] or {}
+                    if chainsWith[s][#chainsWith[s]] ~= i then table.insert(chainsWith[s], i) end
+                end
+            end
+        end
+    end
+    return chainsWith[id] or {}
+end
+
+-- the steps of q's chain that are yours, or nil when q is in no chain of two or more. Several ways can lead to q (Proof of Allegiance: an Aldor and a Scryers one):
+-- the usual one is shown, unless it runs through the side you did not choose, or you came another way (more steps before q done, fewer missing).
+local function BuildChain(q)
+    if not LM_ChainOf then return nil end
+    local key = LM_ChainOf[q.id] and q.id
+    if not key then for _, a in ipairs(q.alt or {}) do if LM_ChainOf[a] then key = a; break end end end
+    if not key then return nil end
+    local function isThis(id)
+        if id == q.id then return true end
+        if q.alt then for _, a in ipairs(q.alt) do if a == id then return true end end end
+        return false
+    end
+    local function rate(chain, groups)   -- how many steps are the other side's, how many before q you did, how many before q you did not
+        local other, done, missing, before = 0, 0, 0, true
+        for i, ids in ipairs(groups) do
+            local mine = false   -- this very version, not one of the same name: that is what tells the ways apart
+            for _, id in ipairs(ids) do
+                if id == key then before = false end
+                if StateOf(id) ~= 0 then mine = true end
+            end
+            if not mine and LM_OtherSide and LM_OtherSide(chain[i], StateOf) then other = other + 1 end
+            if before then
+                if mine then done = done + 1 else missing = missing + 1 end
+            end
+        end
+        return other, done, missing
+    end
+    local usual = LM_ChainOf[key]
+    local all = LM_Chains[usual]
+    if not all then return nil end
+    local chain, groups, inChain = StepsOf(all, isThis)
+    local ways = ChainsWith(key)
+    if #ways > 1 then
+        local other, done, missing = rate(chain, groups)
+        if other > 0 or missing > 0 then
+            for _, i in ipairs(ways) do
+                if i ~= usual then
+                    local c, g, n = StepsOf(LM_Chains[i], isThis)
+                    local o2, d2, m2 = rate(c, g)
+                    if #c >= 2 and (o2 < other or (o2 == other and d2 > done and d2 - m2 > done - missing)) then
+                        chain, groups, inChain, other, done, missing = c, g, n, o2, d2, m2
+                    end
+                end
+            end
+        end
+    end
     if #chain < 2 then return nil end
-    return chain, isThis, groups
+    return chain, isThis, groups, inChain
 end
 
 -- "2/3" for a quest that is a step of a chain, else nil
@@ -731,19 +821,10 @@ local function PartText(q)
 end
 
 local function ChainText(q)
-    local chain, isThis, groups = BuildChain(q)
+    local chain, isThis, groups, inChain = BuildChain(q)
     if not chain then return nil end
     -- a step with several versions (Get the Gnomes Drunk / Get the Goblins Drunk: you do one of them) is done when you finished ANY of them; else the best state of them
-    local function stepStateOf(i)
-        local best = StateOf(chain[i])
-        if best == 4 then return 4 end
-        for _, id in ipairs(groups[i]) do
-            local st = StateOf(id)
-            if st == 4 then return 4 end
-            if st > best then best = st end
-        end
-        return best
-    end
+    local function stepStateOf(i) return StepState(groups[i], inChain) end
     -- how far you are: the furthest step that is done or in your log (only used for the "Start with / next step" wording; steps before it are NOT counted as done)
     local furthest, furthestState = 0, 0
     for i = 1, #chain do
@@ -751,7 +832,7 @@ local function ChainText(q)
         if st == 4 or st == 1 or st == 2 then furthest, furthestState = i, st end
     end
     local function stepState(i)
-        return stepStateOf(i)   -- exactly what the game says: a step is done only if you finished it (or the other version of it)
+        return stepStateOf(i)   -- a step is done only if you finished it (or another version of it)
     end
     -- the name of a step: the version you did (or hold); a step you have not done lists the versions that are yours ("Get the Gnomes Drunk or Get the Goblins Drunk")
     local function stepTitle(i)
@@ -942,6 +1023,8 @@ local function RefreshDetail(q)
     end
     local fac = q.f == 1 and "  -  Alliance" or (q.f == 2 and "  -  Horde" or "")
     table.insert(lines, string.format("Level %d  (requires %d)%s", q.l, q.a, fac))
+    local rep = LM_RepText and LM_RepText(q.id, st)   -- a reputation that is in the way (Reputation.lua)
+    if rep then table.insert(lines, rep) end
     -- who starts it (the name only), and beneath it in grey where: zone and coordinates, printed once
     local starter = q.loc or q.g
     if starter and starter ~= "" and starter ~= "None" then
@@ -1075,13 +1158,35 @@ local function RefreshMap(e)
     end
 end
 
+-- the Summary tab: the lore of the dungeon or zone (Summaries.lua, ZoneSummaries.lua, written by hand)
+local function SummaryOf(e, zones)
+    if zones then return LM_ZoneSummaries and LM_ZoneSummaries[e.id] end   -- none for professions, classes and holidays
+    return LM_Summaries and (LM_Summaries[e.map] or LM_Summaries[e.map .. "-" .. e.exp])
+end
+
+local function RefreshSummary(e, zones)
+    local t = SummaryOf(e, zones)
+    local out = {}
+    for _, part in ipairs({ { "h", "History" }, { "n", "What it is now" }, { "c", "Who you will meet" } }) do
+        if t and t[part[1]] then
+            table.insert(out, "|cffffd100" .. part[2] .. "|r\n" .. t[part[1]])
+        end
+    end
+    f.sumText:SetText(#out > 0 and table.concat(out, "\n\n") or "No summary for this one yet.")
+    f.sumChild:SetHeight(f.sumText:GetHeight() + 8)
+    f.sumScroll:UpdateScrollChildRect()
+    local key = zones and "z" .. e.id or e.map .. "-" .. e.exp
+    if f.sumFor ~= key then f.sumFor = key; f.sumScroll:SetVerticalScroll(0) end   -- another dungeon or zone: back to the top
+end
+
 Refresh = function()
     if not f or not f:IsShown() then return end
     RefreshInstances()
     local zones = sel.mode == "zones"
     local e = zones and LM_Zones and LM_Zones[sel.zone] or (not zones and LM_Data[sel.inst])
     if zones then f.modeZ:LockHighlight(); f.modeD:UnlockHighlight() else f.modeD:LockHighlight(); f.modeZ:UnlockHighlight() end
-    ShowIf(f.tabQuests, not zones); ShowIf(f.tabLoot, not zones)
+    local hasSum = e and (not zones or SummaryOf(e, true)) and true or false
+    ShowIf(f.tabLoot, not zones); ShowIf(f.tabSum, hasSum); ShowIf(f.tabQuests, hasSum)
     ShowIf(f.search, zones); ShowIf(f.searchClear, zones); ShowIf(f.markAll, zones)
     ShowIf(f.tabMap, not zones and e and e.maps and #e.maps > 0)
     if not e then f.title:SetText(""); f.sub:SetText(""); return end
@@ -1090,23 +1195,27 @@ Refresh = function()
     f.title:SetText(e.name)
     local done, total = Progress(e)
     if zones then
-        f.sub:SetText(e.class and string.format("Class quests   |cff909090%d quests left of %d for you|r", total - done, total)
+        local line = (e.class and string.format("Class quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or e.trade and string.format("Profession quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or e.season and string.format("%s   |cff909090%d quests left of %d for you|r", e.dt or "Seasonal Event", total - done, total)
             or e.bg and string.format("Battleground quests   |cff909090%d quests left of %d for you|r", total - done, total)
             or string.format("Around level %d   |cff909090%d quests left of %d for you|r", e.lvl, total - done, total))
+        f.sub:SetText((line:gsub("   |cff", "\n|cff")))
     else
-        f.sub:SetText(string.format("%s, level %d   |cff909090%d bosses, %d quests%s|r", EXP_NAMES[e.exp], e.lvl, #e.bosses, total, total > 0 and string.format(" (%d done)", done) or ""))
+        f.sub:SetText(string.format("%s, level %d\n|cff909090%d bosses, %d quests%s|r", EXP_NAMES[e.exp], e.lvl, #e.bosses, total, total > 0 and string.format(" (%d done)", done) or ""))
     end
     local mapView = not zones and sel.tab == "map" and e.maps and #e.maps > 0
     local loot = not zones and sel.tab == "loot"
-    ShowIf(f.bossPanel, loot); ShowIf(f.lootPanel, loot); ShowIf(f.questPanel, not loot and not mapView); ShowIf(f.detailPanel, not loot and not mapView)
-    ShowIf(f.mapPanel, mapView)
-    if not zones then
-        f.tabLoot:UnlockHighlight(); f.tabQuests:UnlockHighlight(); f.tabMap:UnlockHighlight()
-        if loot then f.tabLoot:LockHighlight() elseif mapView then f.tabMap:LockHighlight() else f.tabQuests:LockHighlight() end
+    local sumView = sel.tab == "summary" and hasSum
+    f.sub:ClearAllPoints(); f.sub:SetPoint("TOPLEFT", 14, -29)   -- two lines, beside the tabs
+    ShowIf(f.bossPanel, loot); ShowIf(f.lootPanel, loot); ShowIf(f.questPanel, not loot and not mapView and not sumView); ShowIf(f.detailPanel, not loot and not mapView and not sumView)
+    ShowIf(f.mapPanel, mapView); ShowIf(f.sumPanel, sumView)
+    do
+        f.tabLoot:UnlockHighlight(); f.tabQuests:UnlockHighlight(); f.tabMap:UnlockHighlight(); f.tabSum:UnlockHighlight()
+        if sumView then f.tabSum:LockHighlight() elseif loot then f.tabLoot:LockHighlight() elseif mapView then f.tabMap:LockHighlight() else f.tabQuests:LockHighlight() end
     end
     if mapView then RefreshMap(e) end
+    if sumView then RefreshSummary(e, zones) end
     if loot then
         f.questScroll:Hide()
         if sel.boss > #e.bosses then sel.boss = 1 end
@@ -1306,13 +1415,15 @@ local function Build()
     -- main panel
     local mp = MakePanel(f, 240, -34, 542, 506)
     f.title = mp:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge"); f.title:SetPoint("TOPLEFT", 14, -10)
-    f.sub = mp:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); f.sub:SetPoint("TOPLEFT", 14, -34)
-    f.tabLoot = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabLoot, 98, 24); f.tabLoot:SetPoint("TOPRIGHT", -108, -6); f.tabLoot:SetText("Rewards")
-    f.tabQuests = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabQuests, 98, 24); f.tabQuests:SetPoint("TOPRIGHT", -210, -6); f.tabQuests:SetText("Quests")
-    f.tabMap = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabMap, 98, 24); f.tabMap:SetPoint("TOPRIGHT", -6, -6); f.tabMap:SetText("Map")
-    -- search box (Zones tab only), top right of the main panel
+    f.sub = mp:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall"); f.sub:SetPoint("TOPLEFT", 14, -34); f.sub:SetJustifyH("LEFT")
+    -- the four views of a dungeon, two by two in the corner: Summary, Quests / Rewards, Map
+    f.tabLoot = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabLoot, 98, 23); f.tabLoot:SetPoint("TOPRIGHT", -108, -30); f.tabLoot:SetText("Rewards")
+    f.tabQuests = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabQuests, 98, 23); f.tabQuests:SetPoint("TOPRIGHT", -6, -6); f.tabQuests:SetText("Quests")
+    f.tabMap = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabMap, 98, 23); f.tabMap:SetPoint("TOPRIGHT", -6, -30); f.tabMap:SetText("Map")
+    f.tabSum = CreateFrame("Button", nil, mp, "UIPanelButtonTemplate"); Size(f.tabSum, 98, 23); f.tabSum:SetPoint("TOPRIGHT", -108, -6); f.tabSum:SetText("Summary")
+    -- search box (Zones tab only), under the Summary and Quests buttons, where Rewards and Map are on the Dungeons view
     f.search = CreateFrame("EditBox", "LMSearchBox", mp, "InputBoxTemplate")
-    Size(f.search, 215, 22); f.search:SetPoint("TOPRIGHT", -8, -7); f.search:SetTextInsets(0, 22, 0, 0);   -- the details column below spans 314 to 534; the box border sticks out 5 on the left
+    Size(f.search, 215, 22); f.search:SetPoint("TOPRIGHT", -8, -31); f.search:SetTextInsets(0, 22, 0, 0);   -- the details column below spans 314 to 534; the box border sticks out 5 on the left
     f.search:SetAutoFocus(false); f.search:SetMaxLetters(40)
     f.searchHint = f.search:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall"); f.searchHint:SetPoint("LEFT", 2, 0); f.searchHint:SetText("Search quests...")
     f.search:SetScript("OnEditFocusGained", function() f.searchHint:Hide() end)
@@ -1327,6 +1438,7 @@ local function Build()
         if t == search then return end
         search = t
         if sel.mode ~= "zones" then return end
+        if t ~= "" then sel.tab = "quests" end   -- searching looks for quests: show them
         BuildInstList()
         local keep = false
         for _, d in ipairs(instList) do if d.idx == sel.zone then keep = true break end end
@@ -1339,6 +1451,7 @@ local function Build()
         ScrollToSel()
     end)
     f.tabMap:SetScript("OnClick", function() sel.tab = "map"; Refresh() end)
+    f.tabSum:SetScript("OnClick", function() sel.tab = "summary"; Refresh() end)
     f.tabLoot:SetScript("OnClick", function() sel.tab = "loot"; Refresh() end)
     f.tabQuests:SetScript("OnClick", function() sel.tab = "quests"; RequestCompleted(); ScanQuestLog(); Refresh() end)
     MakeLine(mp, 10, -56, 522)
@@ -1442,6 +1555,15 @@ local function Build()
         f.mapBtns[i] = b
     end
     f.mapPanel:Hide()
+
+    -- the summary view: one page of text over the whole width
+    f.sumPanel = MakePanel(mp, 8, -62, 526, 432)
+    f.sumScroll = CreateFrame("ScrollFrame", "LMSummaryScroll", f.sumPanel, "UIPanelScrollFrameTemplate")
+    f.sumScroll:SetPoint("TOPLEFT", 14, -12); Size(f.sumScroll, 478, 408)
+    f.sumChild = CreateFrame("Frame", nil, f.sumScroll); Size(f.sumChild, 478, 10)
+    f.sumScroll:SetScrollChild(f.sumChild)
+    f.sumText = f.sumChild:CreateFontString(nil, "OVERLAY", "GameFontHighlight"); f.sumText:SetPoint("TOPLEFT", 0, 0); f.sumText:SetWidth(470); f.sumText:SetJustifyH("LEFT"); f.sumText:SetJustifyV("TOP"); f.sumText:SetSpacing(3)
+    f.sumPanel:Hide()
 
     f.detailPanel = MakePanel(mp, 314, -62, 220, 432)
     f.detailTitle = f.detailPanel:CreateFontString(nil, "OVERLAY", "GameFontNormal"); f.detailTitle:SetPoint("TOPLEFT", 10, -8); f.detailTitle:SetWidth(136); f.detailTitle:SetJustifyH("LEFT")

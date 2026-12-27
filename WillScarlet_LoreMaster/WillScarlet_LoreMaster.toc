@@ -12,4 +12,6 @@ Reps.lua
 Reputation.lua
 Summaries.lua
 ZoneSummaries.lua
+Needs.lua
 WillScarlet_LoreMaster.lua
+MapQuests.lua

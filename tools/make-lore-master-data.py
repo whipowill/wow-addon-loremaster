@@ -561,6 +561,42 @@ def norm(x):
     return "".join(c for c in x.lower() if c.isalnum())
 
 
+def people_in_cities():
+    """{(map, x, y): city} of everybody inside Ironforge, the Undercity and the Exodar. Those cities lie under the ground of another zone, whose map also covers them:
+    who stands this far below that ground, within the map of the city, is in the city (at the gates of Ironforge one stands ON the ground). The heights are in the
+    server's maps/ folder, beside dbc/ (LM_MAPS_DIR); without it nothing is found and such givers are pinned by the map rectangles alone, as before."""
+    folder = os.environ.get("LM_MAPS_DIR", os.path.join(DBC, "..", "maps"))
+    if not os.path.isdir(folder):
+        print("no maps folder (%s): givers inside Ironforge, the Undercity and the Exodar may be pinned on the zone around the city" % folder)
+        return {}
+    grounds = {}
+    def ground_at(m, x, y):
+        gx, gy = 32 - x / 533.3333, 32 - y / 533.3333
+        key = (m, int(gx), int(gy))
+        if key not in grounds:
+            grounds[key] = None
+            fn = os.path.join(folder, "%03d%02d%02d.map" % key)
+            if os.path.exists(fn):
+                d = open(fn, "rb").read()
+                off = struct.unpack_from("<I", d, 20)[0]
+                flags, low, high = struct.unpack_from("<Iff", d, off + 4)
+                n = 129 * 129           # no heights: flat; else as 16 bit, 8 bit or plain numbers
+                grounds[key] = ([low] * n if flags & 1 else [low + v * (high - low) / 65535 for v in struct.unpack_from("<%dH" % n, d, off + 16)] if flags & 2 else
+                                [low + v * (high - low) / 255 for v in struct.unpack_from("<%dB" % n, d, off + 16)] if flags & 4 else struct.unpack_from("<%df" % n, d, off + 16))
+        g = grounds[key]
+        return g[round(gx % 1 * 128) * 129 + round(gy % 1 * 128)] if g else None
+    found = {}
+    rects = {r[2]: struct.unpack("<4f", struct.pack("<4I", *r[4:8])) for r in dbc("WorldMapArea.dbc")[0]}       # left, right (world y), top, bottom (world x)
+    for city, m, deep in ((1537, 0, 90), (1497, 0, 51), (3557, 530, 90)):
+        left, right, top, bottom = rects[city]
+        for table in ("creature", "gameobject"):
+            for x, y, z in sql("SELECT position_x, position_y, position_z FROM %s WHERE map=%d AND position_x BETWEEN %f AND %f AND position_y BETWEEN %f AND %f" % (table, m, bottom, top, right, left)):
+                g = ground_at(m, float(x), float(y))
+                if g is not None and g - float(z) > deep:
+                    found[(m, float(x), float(y))] = city
+    return found
+
+
 def zone_locator():
     """-> locate(map, x, y) = name of the overworld zone (or "") a world position is in"""
     area_rows, area_s = dbc("AreaTable.dbc")
@@ -917,6 +953,9 @@ def write_zones():
         for q, pq in prevq.items():
             if q not in qside and pq in qside:
                 qside[q] = qside[pq]
+    in_city = people_in_cities()
+    def fits(m, x, y, zone_):       # may this spot be pinned on the map of that zone?
+        return in_city.get((m, x, y), zone_) == zone_
     spawns = defaultdict(list)     # (kind, entry) -> [(map, x, y)]
     for e, m, x, y in sql("SELECT id, map, position_x, position_y FROM creature WHERE map IN (0,1,530,571)"):
         spawns[("c", int(e))].append((int(m), float(x), float(y)))
@@ -1019,7 +1058,7 @@ def write_zones():
                     if zones[z2][1] != m:
                         continue
                     xp, yp = (L2 - y) / (L2 - R2) * 100, (T2 - x) / (T2 - B2) * 100
-                    if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    if 0 <= xp <= 100 and 0 <= yp <= 100 and fits(m, x, y, z2):
                         key = (0 if z2 == zone else 1, abs(xp - 50) + abs(yp - 50))
                         if best is None or key < best[0]:
                             best = (key, z2, xp, yp)
@@ -1157,9 +1196,14 @@ def write_zones():
                     continue
                 xp, yp = (L - y) / (L - R) * 100, (T - x) / (T - B) * 100
                 if 0 <= xp <= 100 and 0 <= yp <= 100:
-                    c = locate_z.cont(zones[zone][1], zones[zone][0], xp, yp)
-                    ld = locate_z.land(zones[zone][1], zones[zone][0], xp, yp)
-                    return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[zone][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
+                    at = zone
+                    if not fits(m, x, y, zone):     # this giver is inside a city the zone's map covers: the same giver, on the map of the city
+                        at = in_city[(m, x, y)]
+                        L2, R2, T2, B2 = bounds[at]
+                        xp, yp = (L2 - y) / (L2 - R2) * 100, (T2 - x) / (T2 - B2) * 100
+                    c = locate_z.cont(zones[at][1], zones[at][0], xp, yp)
+                    ld = locate_z.land(zones[at][1], zones[at][0], xp, yp)
+                    return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[at][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
         # the giver stands in ANOTHER zone than the one the quest is filed under (Befouled by Satyr is filed under Orgrimmar, Takata Steelblade is in Desolace):
         # pin it on the zone the giver is really in (the zone whose map rectangle holds the spawn closest to its middle)
         best = None
@@ -1172,9 +1216,13 @@ def write_zones():
                     if 0 <= xp <= 100 and 0 <= yp <= 100:
                         off = abs(xp - 50) + abs(yp - 50)
                         if best is None or off < best[0]:
-                            best = (off, z2, xp, yp)
+                            best = (off, z2, xp, yp, (m, x, y))
         if best:
-            _, z2, xp, yp = best
+            _, z2, xp, yp, spot = best
+            if not fits(*spot, z2):                 # the same giver, on the map of the city he is in
+                z2 = in_city[spot]
+                L2, R2, T2, B2 = bounds[z2]
+                xp, yp = (L2 - spot[2]) / (L2 - R2) * 100, (T2 - spot[1]) / (T2 - B2) * 100
             c = locate_z.cont(zones[z2][1], zones[z2][0], xp, yp)
             ld = locate_z.land(zones[z2][1], zones[z2][0], xp, yp)
             return ",pz=%s,px=%.1f,py=%.1f%s%s" % (lua(zones[z2][0]), xp, yp, ",cx=%.1f,cy=%.1f" % c if c else "", ",lx=%.1f,ly=%.1f" % ld if ld else "")
@@ -1381,7 +1429,7 @@ def write_zones():
                     if zones[z2][1] != m:
                         continue
                     xp, yp = (L2 - y) / (L2 - R2) * 100, (T2 - x) / (T2 - B2) * 100
-                    if 0 <= xp <= 100 and 0 <= yp <= 100:
+                    if 0 <= xp <= 100 and 0 <= yp <= 100 and fits(m, x, y, z2):
                         off = abs(xp - 50) + abs(yp - 50)
                         if best is None or off < best[0]:
                             best = (off, z2, xp, yp)

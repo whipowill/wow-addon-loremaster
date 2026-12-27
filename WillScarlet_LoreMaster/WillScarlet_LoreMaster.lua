@@ -2,7 +2,7 @@
 -- own tables, loot from the server's database filtered with the AtlasLoot boss tables, quests from AtlasQuest (both GPL addons).
 -- Dungeons tab: instances by level, each with Quests and Rewards; Zones tab: overworld zones by level with the quests you can still do.
 -- /lm or /loremaster   open / close        /lm minimap   show / hide the minimap button
-local ADDON = "WillScarlet_LoreMaster"
+local ADDON, ns = "WillScarlet_LoreMaster", select(2, ...)        -- ns: shared with MapQuests.lua
 local ROWH, INST_ROWS, BOSS_ROWS, LOOT_ROWS, QUEST_ROWS, QROWH = 22, 20, 19, 13, 13, 30
 local sel = { mode = "dungeons", inst = 1, zone = 1, boss = 1, variant = 0, quest = nil, tab = "quests" }
 local f, instList, bossBtns, varBtns, lootRows, questRows = nil, {}, {}, {}, {}, {}
@@ -108,8 +108,8 @@ local function ScanSkills()
     end
     if next(closed) then ExpandSkillHeader(0) end
     for i = 1, GetNumSkillLines() do
-        local name, header = GetSkillLineInfo(i)
-        if name and not header then mySkills[name] = true end
+        local name, header, _, rank = GetSkillLineInfo(i)
+        if name and not header then mySkills[name] = rank or 0 end
     end
     if next(closed) then
         for i = GetNumSkillLines(), 1, -1 do
@@ -122,7 +122,7 @@ end
 local function SkillOk(q)
     if not q.sk then return true end
     local name = SKILL_NAMES[q.sk]
-    return not name or mySkills[name] == true
+    return not name or mySkills[name] ~= nil
 end
 
 local function ClassOk(q)
@@ -220,6 +220,9 @@ local function QuestVisible(q)
     local fac = UnitFactionGroup("player")
     return (q.f == 1 and fac == "Alliance") or (q.f == 2 and fac == "Horde")
 end
+
+ns.StateOf, ns.QuestState, ns.ReqLevel, ns.QuestVisible, ns.ScanQuestLog, ns.ScanSkills, ns.RequestCompleted = StateOf, QuestState, ReqLevel, QuestVisible, ScanQuestLog, ScanSkills, RequestCompleted
+function ns.SkillPoints(skill) return mySkills[SKILL_NAMES[skill] or ""] or 0 end
 
 local STATE_TEXT = { [0] = "|cffb0b0b0Not completed|r", [1] = "|cffffd100In your quest log|r", [2] = "|cff40ff40In your log, ready to turn in|r", [3] = "|cffff4040Failed|r", [4] = "|cff40ff40Completed|r" }
 local STATE_ICON = {
@@ -446,10 +449,13 @@ local function Progress(e)
     return done, total
 end
 
--- the left list: dungeons / raids or zones, grouped by expansion (a divider line names each group), by level inside a group.
+-- the left list: dungeons / raids grouped by expansion, zones by continent (a divider line names each group), by level inside a group.
 -- A zone that is mostly the other faction's (you can do 3 quests or fewer there, 8 or more are not for you) is left out unless you have progress there.
-local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King", [3.5] = "Battlegrounds", [4] = "Seasons", [5] = "Professions", [6] = "Class" }
-local ZONE_EXP = { [0] = 1, [1] = 1, [530] = 2, [571] = 3 }   -- by the map a zone is on
+local EXP_TITLES = { [1] = "Classic", [2] = "The Burning Crusade", [3] = "Wrath of the Lich King",
+    [1.1] = "Kalimdor", [1.2] = "Eastern Kingdoms", [2.1] = "Outland", [3.1] = "Northrend", [3.5] = "Battlegrounds", [4] = "Seasons", [5] = "Professions", [6] = "Class" }
+local MAP_GROUP = { [0] = 1.2, [1] = 1.1, [530] = 2.1, [571] = 3.1 }   -- by the map a zone is on
+-- the blood elf and draenei zones are on Outland's map, but belong to the old continents (by zone id)
+local ZONE_GROUP = { [3430] = 1.2, [3433] = 1.2, [3487] = 1.2, [4080] = 1.2, [3524] = 1.1, [3525] = 1.1, [3557] = 1.1 }
 
 local function BuildInstList()
     wipe(instList)
@@ -492,7 +498,7 @@ local function BuildInstList()
                     table.insert(items, { idx = i, name = z.name, lvl = 0, exp = 4, kind = 1, ord = z.so or 99, e = z })
                 end
             elseif total > 0 and not instanceNames[z.name] and not (total <= 3 and foreign >= 8 and done == 0 and not hasLog) then
-                table.insert(items, { idx = i, name = z.name, zn = z.zn, lvl = z.lvl, exp = ZONE_EXP[z.map] or 1, kind = 1, ord = 0, e = z })
+                table.insert(items, { idx = i, name = z.name, zn = z.zn, lvl = z.lvl, exp = ZONE_GROUP[z.id] or MAP_GROUP[z.map] or 1.2, kind = 1, ord = 0, e = z })
             end
         end
     else
@@ -1365,16 +1371,19 @@ local function Build()
         { "Hide completed quests", "hideDone" },
         { "Hide quests over my level", "reachable" },
         { "Hide unobtainable quests", "hideUnob" },
+        { "Show low level quests on map", "mapLow" },
+        { "Show current level quests on map", "mapCurrent" },
     }
     local cogChecks = {}
     for n, it in ipairs(cogItems) do
         local cb = CreateFrame("CheckButton", "LMCogCB" .. n, cogMenu, "UICheckButtonTemplate")
         Size(cb, 22, 22); cb:SetPoint("TOPLEFT", 8, -6 - (n - 1) * 22)
         _G["LMCogCB" .. n .. "Text"]:SetText(it[1]); _G["LMCogCB" .. n .. "Text"]:SetFontObject(GameFontNormalSmall)
-        cb:SetScript("OnClick", function(self) LM_DB[it[2]] = self:GetChecked() and true or false; Refilter() end)
+        cb:SetScript("OnClick", function(self) LM_DB[it[2]] = self:GetChecked() and true or false; Refilter()
+            if ns.MapOptionChanged then ns.MapOptionChanged() elseif it[2]:find("^map") then Print("the map pins need a full restart of the game: it has not loaded MapQuests.lua yet.") end end)
         cogChecks[n] = cb
     end
-    Size(cogMenu, 210, 12 + #cogItems * 22 + 6)
+    Size(cogMenu, 250, 12 + #cogItems * 22 + 6)
     cog:SetScript("OnClick", function(self)
         if cogMenu:IsShown() then cogMenu:Hide() return end
         for n, it in ipairs(cogItems) do cogChecks[n]:SetChecked(LM_DB[it[2]]) end
@@ -1626,14 +1635,24 @@ local function Build()
             end
         end
     end)
-    f:SetScript("OnShow", function() RequestCompleted(); ScanQuestLog(); Refresh() end)
+    f:SetScript("OnShow", function(self)
+        for _, name in ipairs({ "LMFrame", "BMFrame", "PetCollectorFrame", "RecipeCollectorFrame" }) do     -- only one of these windows at a time
+            local other = _G[name]
+            if other and other ~= self and other:IsShown() then other:Hide() end
+        end
+        RequestCompleted(); ScanQuestLog(); Refresh()
+    end)
 end
 
 -- ------------------------------------------------------------------------------------------------ minimap button
 local function PlaceButton(btn)
-    local a = math.rad(LM_DB.minimapPos or 215)
+    local pos = LM_DB.minimapPos or 215
+    local a = math.rad(pos)
     btn:ClearAllPoints()
     btn:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * 80, math.sin(a) * 80)
+    -- a drawing level of its own for every place around the minimap: on one level the rings and icons of buttons that touch get mixed up.
+    -- The Master and Collector addons all do this, so a row of them lies like a fan of cards
+    btn:SetFrameLevel(10 + math.floor((pos % 360) / 4))
 end
 
 local function MakeMinimapButton()
@@ -1648,8 +1667,8 @@ local function MakeMinimapButton()
         local mx, my = Minimap:GetCenter(); local px, py = GetCursorPosition(); local sc = Minimap:GetEffectiveScale()
         LM_DB.minimapPos = math.deg(math.atan2(py / sc - my, px / sc - mx)); PlaceButton(s) end) end)
     btn:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
-    btn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Lore Master"); GameTooltip:AddLine("Click to open. Drag to move.", 1, 1, 1); GameTooltip:Show() end)
-    btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    btn:SetScript("OnEnter", function(self) self:SetFrameLevel(110); GameTooltip:SetOwner(self, "ANCHOR_LEFT"); GameTooltip:AddLine("Lore Master"); GameTooltip:AddLine("Click to open. Drag to move.", 1, 1, 1); GameTooltip:Show() end)
+    btn:SetScript("OnLeave", function(self) GameTooltip:Hide(); PlaceButton(self) end)      -- pointed at: on top; then back in its place
     PlaceButton(btn)
     ShowIf(btn, not LM_DB.hideMinimap)
     return btn

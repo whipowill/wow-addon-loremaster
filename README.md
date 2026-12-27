@@ -16,3 +16,10 @@ Copy the ``WillScarlet_LoreMaster`` folder into your game ``/Interface/AddOns/``
 - Dungeon maps by [Atlas](http://www.atlasmod.com)
 - Dungeon quests by [AtlasQuest](http://www.atlasmod.com)
 - Zone quests by [EveryQuest](https://www.curseforge.com/wow/addons/everyquest)
+
+## External Links
+
+- [Beast Master](https://github.com/whipowill/wow-addon-beastmaster) - the wild beasts, and which of them you can tame
+- [Pet Collector](https://github.com/whipowill/wow-addon-pet-collector) - companion pets and mounts
+- [Recipe Collector](https://github.com/whipowill/wow-addon-recipe-collector) - every profession recipe
+- [Bass Pro](https://github.com/whipowill/wow-addon-basspro) - where every fish is best caught

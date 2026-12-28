@@ -53,6 +53,7 @@ local function Index()
     for _, inst in ipairs(LM_Data or {}) do
         for _, q in ipairs(inst.quests or {}) do Add(q) end
     end
+    for _, q in ipairs(LM_MapOnly or {}) do Add(q) end              -- the ones that only lead to another quest
 end
 
 local function Done(id)
@@ -161,7 +162,53 @@ local function Read()
     if GetTime() - asked > 2 then asked = GetTime(); ns.RequestCompleted() end
 end
 
-function ns.MapOptionChanged() Read(); Again() end
+function ns.MapOptionChanged()
+    Read(); Again()
+    if ns.MapButtonLook then ns.MapButtonLook() end                 -- changed in the gear menu
+end
+
+-- the button on the world map that shows and hides the quest givers. The Master and Collector addons share one row, and look alike.
+-- It works the two switches of the gear menu: hiding turns both off and remembers which were on, showing brings those back (the first time: the quests of your level)
+local function MakeMapButton()
+    WillScarletMapButtons = WillScarletMapButtons or {}
+    local btn = CreateFrame("Button", "LMMapButton", WorldMapButton)
+    btn:SetWidth(24); btn:SetHeight(24); btn:SetFrameLevel(WorldMapButton:GetFrameLevel() + 25)
+    table.insert(WillScarletMapButtons, 1, btn)                     -- far left: those already there move one place to the right, later ones go to the end
+    for i, b in ipairs(WillScarletMapButtons) do b:ClearAllPoints(); b:SetPoint("TOPLEFT", WorldMapDetailFrame, "TOPLEFT", 10 + (i - 1) * 30, -10) end
+    btn.back = btn:CreateTexture(nil, "BACKGROUND"); btn.back:SetPoint("TOPLEFT", -2, 2); btn.back:SetPoint("BOTTOMRIGHT", 2, -2); btn.back:SetTexture("Interface\\Buttons\\WHITE8X8")
+    btn.tex = btn:CreateTexture(nil, "ARTWORK"); btn.tex:SetAllPoints(); btn.tex:SetTexture("Interface\\Icons\\INV_Misc_Book_09"); btn.tex:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
+    local function On() return LM_DB.mapLow or LM_DB.mapCurrent end
+    local function Look(self)       -- on: gold frame; off: gray and dim
+        local on = On()
+        self.tex:SetDesaturated(not on); self.tex:SetAlpha(on and 1 or 0.6)
+        if on then self.back:SetVertexColor(1, 0.82, 0) else self.back:SetVertexColor(0.25, 0.25, 0.25) end
+    end
+    local function Tip(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine("Lore Master")
+        GameTooltip:AddLine((not On() and "Quests: hidden. Click to show." or (LM_DB.mapLow and LM_DB.mapCurrent and "Quests" or LM_DB.mapLow and "Low level quests" or "Current level quests") .. ": shown. Click to hide."), 1, 1, 1)
+        GameTooltip:Show()
+    end
+    btn:SetScript("OnClick", function(self)
+        if On() then
+            LM_DB.mapWas = { low = LM_DB.mapLow, current = LM_DB.mapCurrent }
+            LM_DB.mapLow, LM_DB.mapCurrent = false, false
+            ns.ClearPins()                                          -- hidden: the marks set by hand go too
+        else
+            local was = LM_DB.mapWas or { current = true }
+            LM_DB.mapLow, LM_DB.mapCurrent = was.low or false, was.current or false
+        end
+        PlaySound("igMainMenuOptionCheckBoxOn")
+        ns.MapOptionChanged()
+        Look(self); Tip(self)
+    end)
+    btn:SetScript("OnEnter", Tip)
+    btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    btn:SetScript("OnShow", Look)
+    ns.MapButtonLook = function() Look(btn) end
+    Look(btn)
+end
 
 local ev = CreateFrame("Frame")
 for _, event in ipairs({ "WORLD_MAP_UPDATE", "QUEST_QUERY_COMPLETE", "QUEST_LOG_UPDATE", "PLAYER_LEVEL_UP", "PLAYER_LOGIN", "CALENDAR_UPDATE_EVENT_LIST" }) do ev:RegisterEvent(event) end
@@ -173,6 +220,7 @@ ev:SetScript("OnEvent", function(_, event)
     elseif event == "PLAYER_LOGIN" then
         local _, month, _, year = CalendarGetDate()
         CalendarSetAbsMonth(month, year); OpenCalendar()            -- asks the server for the holidays
+        MakeMapButton()
     elseif event == "CALENDAR_UPDATE_EVENT_LIST" then
         if WorldMapFrame:IsShown() then Again() end
     elseif event == "PLAYER_LEVEL_UP" then

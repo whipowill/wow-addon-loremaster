@@ -334,6 +334,8 @@ local function ClearPins()
     UpdatePins()
 end
 
+ns.ClearPins = ClearPins
+
 local function EnsureClearBtn()
     if clearBtn then return end
     clearBtn = CreateFrame("Button", nil, WorldMapButton, "UIPanelButtonTemplate")
@@ -1636,7 +1638,7 @@ local function Build()
         end
     end)
     f:SetScript("OnShow", function(self)
-        for _, name in ipairs({ "LMFrame", "BMFrame", "PetCollectorFrame", "RecipeCollectorFrame" }) do     -- only one of these windows at a time
+        for _, name in ipairs({ "LMFrame", "BMFrame", "PetCollectorFrame", "RecipeCollectorFrame", "BookwormFrame" }) do     -- only one of these windows at a time
             local other = _G[name]
             if other and other ~= self and other:IsShown() then other:Hide() end
         end

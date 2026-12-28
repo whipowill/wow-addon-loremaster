@@ -21,6 +21,10 @@ Copy the ``WillScarlet_LoreMaster`` folder into your game ``/Interface/AddOns/``
 - Dungeon quests by [AtlasQuest](http://www.atlasmod.com)
 - Zone quests by [EveryQuest](https://www.curseforge.com/wow/addons/everyquest)
 
+## License
+
+[GNU General Public License v2.0](LICENSE), the license of Atlas, AtlasLoot and AtlasQuest. The dungeon maps, boss lists and dungeon quests come from those addons.
+
 ## External Links
 
 - [Beast Master](https://github.com/whipowill/wow-addon-beastmaster) - the wild beasts, and which of them you can tame

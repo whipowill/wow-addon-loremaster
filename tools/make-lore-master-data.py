@@ -154,6 +154,24 @@ def dead_quests():
     return _DEAD
 
 
+NEVER_NOTE = "Nobody on this server gives this quest or takes it in."
+_NEVER = None
+def never_offered():
+    """quest ids nobody gives AND nobody takes in on this server (no NPC, object, item, event, spell or smart script), whatever the stock list or its giver list says.
+    The Zones tab marks them Unobtainable: no pin on the world map, not counted (Fiora Longears 1132: the stock list says Wiley the Black, who has nothing for you).
+    Quests that complete by themselves (QuestType 0) need no turn-in and are left alone. A C++ script that gives a quest is not seen here: check a new one by hand."""
+    global _NEVER
+    if _NEVER is None:
+        ints = lambda q: {int(r[0]) for r in sql(q) if r and r[0].isdigit()}
+        used = ints("SELECT startquest FROM item_template WHERE startquest > 0") | ints("SELECT action_param1 FROM smart_scripts WHERE action_type IN (6, 7, 15, 26)")
+        for tab in ("creature_queststarter", "gameobject_queststarter", "creature_questender", "gameobject_questender", "game_event_creature_quest", "game_event_gameobject_quest"):
+            used |= ints("SELECT quest FROM %s" % tab)
+        for k in (1, 2, 3):
+            used |= ints("SELECT EffectMiscValue_%d FROM spell_dbc WHERE Effect_%d = 150 AND EffectMiscValue_%d > 0" % (k, k, k))
+        _NEVER = ints("SELECT ID FROM quest_template WHERE QuestType <> 0") - used
+    return _NEVER
+
+
 def dbc(name):
     d = open(os.path.join(DBC, name), "rb").read()
     magic, n, f, rs, ss = struct.unpack("<4sIIII", d[:20])
@@ -1412,6 +1430,10 @@ def write_zones():
         if _multi:
             _h = QUEST_BY_HAND.setdefault(qid, {})
             _h["note"] = ((_h.get("note", "") + " ") if _h.get("note") else "") + _multi
+        if qid in never_offered():
+            _h = QUEST_BY_HAND.setdefault(qid, {})
+            _h["un"] = True
+            _h.setdefault("note", NEVER_NOTE)
         if qid in QUEST_BY_HAND:
             _s = byzone[zone][-1]
             _i = _s.rfind(",r={")

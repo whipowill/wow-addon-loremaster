@@ -111,3 +111,6 @@ Left out: holiday and battleground quests, quests that begin with an item, giver
 
 ## Givers inside Ironforge, the Undercity, the Exodar (2026-12-26)
 The map rectangles of Dun Morogh, Tirisfal Glades / Silverpine and Azuremyst Isle also cover these cities, so about 100 givers were pinned outside. `people_in_cities()` in the generator finds who stands far below the open ground (server `maps/` folder, `LM_MAPS_DIR`, default beside `dbc/`); those are pinned on the city's map.
+
+## Quests nobody gives (2026-12-28)
+`never_offered()` in the generator marks a zone quest `un=1` (Unobtainable, no pin, not counted) when nothing on the server gives it AND nothing takes it in, even if EveryQuest_QuestGivers names a giver. Reported with Fiora Longears (1132): pinned on Wiley the Black in Redridge, listed under Wetlands, offered by nobody. 32 quests; the same edit was made to the shipped `Zones.lua` without a full regeneration.

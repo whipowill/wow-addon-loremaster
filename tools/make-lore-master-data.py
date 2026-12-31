@@ -267,6 +267,10 @@ CLASSIC_RAIDS = {
         ("Thaddius", [351000, 351001, 351002], 0), ("Sapphiron", [351018], 0), ("Kel'Thuzad", [351019], 0)]),
     249: ("Onyxia's Lair", -1, [("Onyxia", [10184], 0)]),
 }
+# bosses with their own loot that DungeonEncounter.dbc leaves out, because it counts two bosses fought together as one: map -> [(boss name, listed before this one)]
+EXTRA_BOSSES = {
+    189: [("Scarlet Commander Mograine", "High Inquisitor Whitemane")],
+}
 # quests the server data can not describe on its own (no giver, a reward of a removed event): giver text, objective and a note, by hand; "un": True marks the quest "Unobtainable" in the addon
 # (kind, entry) -> (filed zone name it must NOT be pinned on,): Fallen Hero of the Horde (7572) stands in Swamp of Sorrows, his quests are filed under Blasted Lands
 GIVER_NOT_IN_FILED_ZONE = {("c", 7572): ("Blasted Lands",)}
@@ -1836,6 +1840,10 @@ def main():
         if mid in maps and name not in enc[mid]:
             enc[mid][name] = order
     enc = {m: [{"name": n, "order": o, "entries": set()} for n, o in sorted(v.items(), key=lambda kv: (kv[1], kv[0]))] for m, v in enc.items()}
+    for m, extra in EXTRA_BOSSES.items():
+        for n, before in extra:
+            at = next(i for i, b in enumerate(enc[m]) if b["name"] == before)
+            enc[m].insert(at, {"name": n, "order": enc[m][at]["order"], "entries": set()})
 
     # creature templates: loot ids, difficulty variants
     ct = {}

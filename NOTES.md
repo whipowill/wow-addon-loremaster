@@ -114,3 +114,6 @@ The map rectangles of Dun Morogh, Tirisfal Glades / Silverpine and Azuremyst Isl
 
 ## Quests nobody gives (2026-12-28)
 `never_offered()` in the generator marks a zone quest `un=1` (Unobtainable, no pin, not counted) when nothing on the server gives it AND nothing takes it in, even if EveryQuest_QuestGivers names a giver. Reported with Fiora Longears (1132): pinned on Wiley the Black in Redridge, listed under Wetlands, offered by nobody. 32 quests; the same edit was made to the shipped `Zones.lua` without a full regeneration.
+
+## Bosses the game's list leaves out (2026-12-30)
+`DungeonEncounter.dbc` counts bosses fought together as one, so Scarlet Commander Mograine (with Whitemane) and his loot were missing. `EXTRA_BOSSES` in the generator adds such a boss; the same line was put in the shipped `Data.lua` without a full rebuild.

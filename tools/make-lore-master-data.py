@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the data files of the Lore Master addon (Data.lua, Zones.lua, Chains.lua and the map images in WillScarlet_LoreMaster/): every dungeon and raid with its
+"""Generates the data files of the Loremaster addon (Data.lua, Zones.lua, Chains.lua and the map images in WillScarlet_LoreMaster/): every dungeon and raid with its
 bosses, their loot (normal / heroic / 25 player) and quests, the quests of every zone, and the quest chains.
 
     python3 tools/make-lore-master-data.py
@@ -213,7 +213,7 @@ SEASON_DATES = {
     "Pilgrim's Bounty": (11, "The week of US Thanksgiving (about Nov 22 - 28)"),
     "Winter Veil": (12, "Dec 15 - Jan 2"),
 }
-SKIP_QUESTS = {550, 7863, 7864, 7865, 7866, 7867, 7868, 8260, 8261, 8262, 8263, 8264, 8265}   # quests Lore Master does not list at all: the Sun's Reach progression event (added below) and 550 "Battle of Hillsbrad" (deprecated in `disables`, replaced by 14351)
+SKIP_QUESTS = {550, 7863, 7864, 7865, 7866, 7867, 7868, 8260, 8261, 8262, 8263, 8264, 8265}   # quests Loremaster does not list at all: the Sun's Reach progression event (added below) and 550 "Battle of Hillsbrad" (deprecated in `disables`, replaced by 14351)
 # dead copies: nothing on the server starts them, no other quest needs them, and a quest of the same name with a known giver is listed next to them
 SKIP_QUESTS |= {781, 3638, 11790, 12479, 12586, 12881, 13052, 13173, 13417, 13429, 13524, 13825, 13826, 14436, 14437, 14438, 14439, 14440}
 # flagged repeatable in the database (their item drops again), so the repeatable filter would hide them, but they are a step of a normal chain:
@@ -917,7 +917,7 @@ def write_zones():
                  "REPLACE(REPLACE(LEFT(q.LogDescription, 220), CHAR(10), ' '), CHAR(13), ' ') FROM quest_template q LEFT JOIN quest_template_addon a ON a.ID = q.ID WHERE q.QuestSortID > 0 OR q.QuestSortID IN (%s)" % ",".join(str(k) for k in list(TRADE_SORTS) + list(SEASON_SORTS) + list(CLASS_SORTS))
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(season_of)) if season_of else "")
                  + (" OR q.ID IN (%s)" % ",".join(str(i) for i in sorted(everyquest())) if everyquest() else ""))
-    q_rows = [r for r in q_rows if int(r[0]) not in SKIP_QUESTS]   # quests Lore Master does not list (and no alt / chain / parent may mention them either)
+    q_rows = [r for r in q_rows if int(r[0]) not in SKIP_QUESTS]   # quests Loremaster does not list (and no alt / chain / parent may mention them either)
     # a quest filed under a sub-area (Shadowglen, Northshire Valley, Sunstrider Isle, Coldarra, ...) belongs to the zone that holds it. Sub-areas named
     # after an instance are left alone: those quests live under Dungeons
     map_rows, map_s = dbc("Map.dbc")

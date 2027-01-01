@@ -1,4 +1,4 @@
-# Lore Master: developer notes (not for players)
+# Loremaster: developer notes (not for players)
 
 ## Layout
 - This repo folder is the MASTER copy. The addon itself is the `WillScarlet_LoreMaster/` subfolder; `README.md` and this file stay outside it so they are not installed. Edit here, then copy `WillScarlet_LoreMaster/` into the client's AddOns folder.

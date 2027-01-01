@@ -1,4 +1,4 @@
-"""Short display names for the Lore Master dungeon list (used by make-lore-master-data.py and for patching Data.lua)."""
+"""Short display names for the Loremaster dungeon list (used by make-lore-master-data.py and for patching Data.lua)."""
 SHORT = {
     "Hellfire Citadel: Ramparts": "Hellfire Ramparts",
     "Ahn'kahet: The Old Kingdom": "Ahn'kahet",

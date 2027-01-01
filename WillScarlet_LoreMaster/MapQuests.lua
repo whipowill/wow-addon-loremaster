@@ -186,7 +186,7 @@ local function MakeMapButton()
     end
     local function Tip(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine("Lore Master")
+        GameTooltip:AddLine("Loremaster")
         GameTooltip:AddLine((not On() and "Quests: hidden. Click to show." or (LM_DB.mapLow and LM_DB.mapCurrent and "Quests" or LM_DB.mapLow and "Low level quests" or "Current level quests") .. ": shown. Click to hide."), 1, 1, 1)
         GameTooltip:Show()
     end
